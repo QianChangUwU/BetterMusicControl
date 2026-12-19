@@ -1,0 +1,866 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace BetterMusicControl.Services;
+
+/// <summary>
+/// NetEase's SMTC timeline is unreliable: for some tracks it reports zero
+/// duration/position and returns true from TryChangePlaybackPositionAsync
+/// without actually seeking. The desktop client registers its own
+/// orpheus://&lt;base64(JSON)&gt; protocol (cloudmusic.exe --webcmd) which does
+/// perform a real seek (playing/setPlayingPosition -> DoSeek).
+///
+/// Any webcmd briefly shows the client window. Before sending, all cloudmusic
+/// top-level windows are given an empty region so they cannot paint; a short
+/// guard keeps that true, returns the previous focus, then restores the
+/// original visibility state. Only the fixed seek command is ever issued.
+/// </summary>
+internal static class NetEaseSeekBridge
+{
+    // Shortened guard window (1.8s instead of 8.5s) and non-redundant region
+    // blinding prevent DWM/UI stutter while still suppressing webcmd flashes.
+    private const int GuardDurationMs = 1800;
+    private const int SwHide = 0;
+    private const int SwMinimize = 6;
+    private const uint SwpNoSize = 0x0001;
+    private const uint SwpNoMove = 0x0002;
+    private const uint SwpNoZOrder = 0x0004;
+    private const uint SwpNoActivate = 0x0010;
+    private const uint SwpFramechanged = 0x0020;
+    private const int GwlExStyle = -20;
+    private const long WsExNoActivate = 0x08000000L;
+    private const long WsExLayered = 0x00080000L;
+    private const uint LwaAlpha = 0x00000002;
+    private const uint LsfwLock = 1;
+    private const uint LsfwUnlock = 2;
+
+    private static readonly object Guard = new();
+    private static GuardContext? activeContext;
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr ShellExecuteW(
+        IntPtr hwnd,
+        string? lpOperation,
+        string lpFile,
+        string? lpParameters,
+        string? lpDirectory,
+        int nShowCmd);
+
+    private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassNameW(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr hWnd, int command);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool BringWindowToTop(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetCurrentThreadId();
+
+    [DllImport("user32.dll")]
+    private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool attach);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetWindowPos(
+        IntPtr hWnd,
+        IntPtr hWndInsertAfter,
+        int x,
+        int y,
+        int cx,
+        int cy,
+        uint flags);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SetLayeredWindowAttributes(
+        IntPtr hWnd,
+        uint crKey,
+        byte bAlpha,
+        uint dwFlags);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetLayeredWindowAttributes(
+        IntPtr hWnd,
+        out uint crKey,
+        out byte bAlpha,
+        out uint dwFlags);
+
+    [DllImport("gdi32.dll")]
+    private static extern IntPtr CreateRectRgn(int left, int top, int right, int bottom);
+
+    [DllImport("gdi32.dll")]
+    private static extern bool DeleteObject(IntPtr handle);
+
+    [DllImport("user32.dll")]
+    private static extern int SetWindowRgn(IntPtr hWnd, IntPtr region, bool redraw);
+
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW", SetLastError = true)]
+    private static extern IntPtr GetWindowLongPtrW(IntPtr hWnd, int index);
+
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", SetLastError = true)]
+    private static extern IntPtr SetWindowLongPtrW(IntPtr hWnd, int index, IntPtr newValue);
+
+    [DllImport("user32.dll")]
+    private static extern bool LockSetForegroundWindow(uint lockCode);
+
+    public static bool TrySeek(TimeSpan position)
+    {
+        var seconds = Math.Round(Math.Max(0.0, position.TotalSeconds), 3);
+        var json = "{\"cmd\":\"seek\",\"value\":"
+            + seconds.ToString("0.###", CultureInfo.InvariantCulture)
+            + "}";
+        return TrySend(json);
+    }
+
+    public static bool TrySetPlaybackMode(string mode)
+    {
+        if (mode is not ("cycle" or "single" or "random" or "order"))
+        {
+            return false;
+        }
+
+        // onWebMessage accepts these four lowercase values and maps them to
+        // playCycle / playOneCycle / playRandom / playOrder. The client then
+        // logs「播放模式切换」, which NetEasePlaybackLogReader reads back.
+        var json = "{\"cmd\":\"mode\",\"value\":\"" + mode + "\"}";
+        // The switchPlayingMode saga needs a paintable window. When NetEase is
+        // already visible, do not empty its region for this command (the
+        // reference helper behaves the same way); fall back to the normal
+        // blinded guard when it is hidden/minimized.
+        return HasVisibleNetEaseWindow() ? TrySendDirect(json) : TrySend(json);
+    }
+
+    public static bool TryPlaySong(string songId)
+    {
+        if (string.IsNullOrEmpty(songId) || songId.Any(character => !char.IsDigit(character)))
+        {
+            return false;
+        }
+
+        // play/song replaces the queue with this song and starts it. The
+        // caller re-appends the rest of the playlist immediately afterwards.
+        return TrySend("{\"cmd\":\"play\",\"type\":\"song\",\"id\":\"" + songId + "\"}");
+    }
+
+    public static bool TryPlaylistAddToNext(IReadOnlyList<string> songIds)
+    {
+        if (songIds.Count == 0)
+        {
+            return true;
+        }
+
+        var value = new StringBuilder(songIds.Count * 14);
+        value.Append('[');
+        for (var index = 0; index < songIds.Count; index++)
+        {
+            var songId = songIds[index];
+            if (string.IsNullOrEmpty(songId) || songId.Any(character => !char.IsDigit(character)))
+            {
+                return false;
+            }
+
+            if (index > 0)
+            {
+                value.Append(',');
+            }
+
+            value.Append('"').Append(songId).Append('"');
+        }
+
+        value.Append(']');
+        return TrySend("{\"cmd\":\"playingList\",\"type\":\"addToNext\",\"value\":" + value + "}");
+    }
+
+    public static bool TryResume() => TrySend("{\"cmd\":\"resume\"}");
+
+    private static bool TrySend(string json)
+    {
+        var uri = "orpheus://" + Convert.ToBase64String(Encoding.UTF8.GetBytes(json));
+
+        lock (Guard)
+        {
+            var processIds = GetNetEaseProcessIds();
+            if (processIds.Count == 0)
+            {
+                return false;
+            }
+
+            // NetEase's white border/frame windows (OrpheusShadow) are
+            // re-shown by the client after webcmd. Mute them before sending and
+            // never un-mute them (they are not part of the normal content).
+            MuteShadowWindows(processIds);
+
+            var isNew = activeContext is null;
+            var context = activeContext ??= new GuardContext
+            {
+                ForegroundBefore = GetForegroundWindow(),
+            };
+            lock (context.Sync)
+            {
+                foreach (var pid in processIds)
+                {
+                    context.ProcessIds.Add(pid);
+                }
+            }
+
+            if (isNew)
+            {
+                CaptureInitialWindows(context);
+            }
+
+            BlindWindows(context);
+            context.LastSeekTicks = Environment.TickCount64;
+            if (!context.LockedForeground && LockSetForegroundWindow(LsfwLock))
+            {
+                context.LockedForeground = true;
+            }
+
+            var result = ShellExecuteW(IntPtr.Zero, "open", uri, null, null, 0);
+            if (result.ToInt64() <= 32)
+            {
+                if (isNew && !context.GuardStarted)
+                {
+                    RestoreAll(context);
+                    activeContext = null;
+                }
+
+                return false;
+            }
+
+            if (!context.GuardStarted)
+            {
+                context.GuardStarted = true;
+                var guard = new Thread(() => GuardLoop(context))
+                {
+                    IsBackground = true,
+                    Name = "MediaControlOverlay.NetEaseSeekGuard",
+                };
+                guard.Start();
+            }
+
+            return true;
+        }
+    }
+
+    private static bool TrySendDirect(string json)
+    {
+        var uri = "orpheus://" + Convert.ToBase64String(Encoding.UTF8.GetBytes(json));
+        var result = ShellExecuteW(IntPtr.Zero, "open", uri, null, null, 0);
+        return result.ToInt64() > 32;
+    }
+
+    private static bool HasVisibleNetEaseWindow()
+    {
+        try
+        {
+            foreach (var process in Process.GetProcessesByName("cloudmusic"))
+            {
+                using (process)
+                {
+                    var handle = process.MainWindowHandle;
+                    if (handle != IntPtr.Zero && IsWindowVisible(handle) && !IsIconic(handle))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return false;
+    }
+
+    public static void Cancel()
+    {
+        lock (Guard)
+        {
+            if (activeContext is { } context)
+            {
+                RestoreAll(context);
+                activeContext = null;
+            }
+        }
+    }
+
+    private static void GuardLoop(GuardContext context)
+    {
+        try
+        {
+            while (true)
+            {
+                Thread.Sleep(40);
+                lock (Guard)
+                {
+                    if (!ReferenceEquals(activeContext, context))
+                    {
+                        return;
+                    }
+
+                    if (Environment.TickCount64 - context.LastSeekTicks >= GuardDurationMs)
+                    {
+                        RestoreAll(context);
+                        activeContext = null;
+                        return;
+                    }
+                }
+
+                BlindWindows(context);
+                RestoreFocusIfStolen(context);
+            }
+        }
+        catch
+        {
+            lock (Guard)
+            {
+                if (ReferenceEquals(activeContext, context))
+                {
+                    try
+                    {
+                        RestoreAll(context);
+                    }
+                    catch
+                    {
+                    }
+
+                    activeContext = null;
+                }
+            }
+        }
+    }
+
+    private static void CaptureInitialWindows(GuardContext context)
+    {
+        foreach (var handle in EnumerateProcessWindows(context))
+        {
+            lock (context.Sync)
+            {
+                context.Windows[handle] = new WindowState
+                {
+                    WasVisible = IsWindowVisible(handle),
+                    WasIconic = IsIconic(handle),
+                    OriginalExStyle = GetWindowLongPtrW(handle, GwlExStyle).ToInt64(),
+                    StyleCaptured = true,
+                    IsShadow = IsShadowClassName(GetWindowClassName(handle)),
+                };
+                CaptureLayerState(context.Windows[handle], handle);
+            }
+        }
+    }
+
+    private static void BlindWindows(GuardContext context)
+    {
+        foreach (var handle in EnumerateProcessWindows(context))
+        {
+            lock (context.Sync)
+            {
+                if (!context.Windows.ContainsKey(handle))
+                {
+                    // A window created/revealed by the client's show effect was
+                    // not there before the seek. Treat it as originally hidden.
+                    // Remember its original style so WS_EX_NOACTIVATE can be
+                    // removed reliably.
+                    context.Windows[handle] = new WindowState
+                    {
+                        WasVisible = false,
+                        WasIconic = false,
+                        OriginalExStyle = GetWindowLongPtrW(handle, GwlExStyle).ToInt64(),
+                        StyleCaptured = true,
+                        IsShadow = IsShadowClassName(GetWindowClassName(handle)),
+                    };
+                    CaptureLayerState(context.Windows[handle], handle);
+                }
+
+                var needsRegionBlind = false;
+                if (context.Windows.TryGetValue(handle, out var state) && state.StyleCaptured)
+                {
+                    if (!state.AddedNoActivate)
+                    {
+                        var currentStyle = GetWindowLongPtrW(handle, GwlExStyle).ToInt64();
+                        if ((currentStyle & WsExNoActivate) == 0)
+                        {
+                            SetWindowLongPtrW(handle, GwlExStyle, new IntPtr(currentStyle | WsExNoActivate));
+                            if ((GetWindowLongPtrW(handle, GwlExStyle).ToInt64() & WsExNoActivate) != 0)
+                            {
+                                state.AddedNoActivate = true;
+                            }
+                        }
+                    }
+
+                    if (!state.GhostApplied && ShouldGhostWindow(handle))
+                    {
+                        state.GhostApplied = TryGhost(handle);
+                    }
+
+                    if (!state.RegionBlinded)
+                    {
+                        state.RegionBlinded = true;
+                        needsRegionBlind = true;
+                    }
+                }
+
+                if (needsRegionBlind)
+                {
+                    ApplyEmptyRegion(handle);
+                }
+            }
+        }
+    }
+
+    private static void RestoreAll(GuardContext context)
+    {
+        Dictionary<IntPtr, WindowState> states;
+        uint[] processIds;
+        lock (context.Sync)
+        {
+            states = new Dictionary<IntPtr, WindowState>(context.Windows);
+            processIds = context.ProcessIds.ToArray();
+        }
+
+        foreach (var pair in states)
+        {
+            var handle = pair.Key;
+            var state = pair.Value;
+            if (!IsWindow(handle))
+            {
+                continue;
+            }
+
+            if (state.WasVisible && !state.WasIconic)
+            {
+                // Originally fully visible: keep it visible, only restore pixels.
+            }
+            else if (state.WasIconic)
+            {
+                if (IsWindowVisible(handle) && !IsIconic(handle))
+                {
+                    ShowWindow(handle, SwMinimize);
+                }
+            }
+            else
+            {
+                if (IsWindowVisible(handle))
+                {
+                    ShowWindow(handle, SwHide);
+                }
+            }
+        }
+
+        foreach (var handle in EnumerateProcessWindows(context).Concat(states.Keys).Distinct())
+        {
+            if (!IsWindow(handle))
+            {
+                continue;
+            }
+
+            if ((!states.TryGetValue(handle, out var state) || (state.WasVisible && !state.WasIconic))
+                && context.ForegroundBefore != IntPtr.Zero
+                && context.ForegroundBefore != handle
+                && IsWindow(context.ForegroundBefore)
+                && IsCloudmusicWindow(handle, processIds)
+                && !IsCloudmusicWindow(context.ForegroundBefore, processIds))
+            {
+                SetWindowPos(
+                    handle,
+                    context.ForegroundBefore,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SwpNoMove | SwpNoSize | SwpNoActivate);
+            }
+
+            if (states.TryGetValue(handle, out var styleState)
+                && styleState.AddedNoActivate
+                && styleState.StyleCaptured
+                && !styleState.GhostApplied)
+            {
+                SetWindowLongPtrW(handle, GwlExStyle, new IntPtr(styleState.OriginalExStyle));
+                styleState.AddedNoActivate = false;
+            }
+
+            // An empty region belongs to the window until replaced. Remove it
+            // only after restoring the original show state, so hidden/minimized
+            // windows never flash during the final frame.
+            // OrpheusShadow border windows are the exception: re-enabling
+            // their region instantly restores the white frame that the seek
+            // show-effect had just revealed. Keep them muted permanently.
+            var isShadow = (states.TryGetValue(handle, out var shadowState) && shadowState.IsShadow)
+                || IsShadowClassName(GetWindowClassName(handle));
+            if (!isShadow)
+            {
+                SetWindowRgn(handle, IntPtr.Zero, true);
+            }
+
+            if (states.TryGetValue(handle, out var ghostState) && ghostState.GhostApplied)
+            {
+                RestoreGhost(handle, ghostState);
+                ghostState.GhostApplied = false;
+            }
+
+        }
+
+        if (context.LockedForeground)
+        {
+            LockSetForegroundWindow(LsfwUnlock);
+            context.LockedForeground = false;
+        }
+
+        var foreground = GetForegroundWindow();
+        if (context.ForegroundBefore != IntPtr.Zero
+            && IsWindow(context.ForegroundBefore)
+            && foreground != context.ForegroundBefore
+            && IsCloudmusicWindow(foreground, processIds))
+        {
+            ForceForeground(context.ForegroundBefore);
+        }
+    }
+
+    private static void RestoreFocusIfStolen(GuardContext context)
+    {
+        if (context.ForegroundBefore == IntPtr.Zero || !IsWindow(context.ForegroundBefore))
+        {
+            return;
+        }
+
+        var foreground = GetForegroundWindow();
+        if (foreground == context.ForegroundBefore)
+        {
+            return;
+        }
+
+        uint[] processIds;
+        lock (context.Sync)
+        {
+            processIds = context.ProcessIds.ToArray();
+        }
+
+        if (IsCloudmusicWindow(foreground, processIds))
+        {
+            ForceForeground(context.ForegroundBefore);
+        }
+    }
+
+    private static void ApplyEmptyRegion(IntPtr handle)
+    {
+        if (handle == IntPtr.Zero || !IsWindow(handle))
+        {
+            return;
+        }
+
+        var region = CreateRectRgn(0, 0, 0, 0);
+        if (region == IntPtr.Zero)
+        {
+            return;
+        }
+
+        if (SetWindowRgn(handle, region, false) == 0)
+        {
+            DeleteObject(region);
+        }
+    }
+
+    private static List<IntPtr> EnumerateProcessWindows(GuardContext context)
+    {
+        uint[] processIds;
+        lock (context.Sync)
+        {
+            processIds = context.ProcessIds.ToArray();
+        }
+
+        var handles = new List<IntPtr>();
+        EnumWindows(
+            (handle, _) =>
+            {
+                GetWindowThreadProcessId(handle, out var processId);
+                if (Array.IndexOf(processIds, processId) >= 0)
+                {
+                    handles.Add(handle);
+                }
+
+                return true;
+            },
+            IntPtr.Zero);
+        return handles;
+    }
+
+    private static HashSet<uint> GetNetEaseProcessIds()
+    {
+        var result = new HashSet<uint>();
+        try
+        {
+            foreach (var process in Process.GetProcessesByName("cloudmusic"))
+            {
+                result.Add((uint)process.Id);
+                process.Dispose();
+            }
+        }
+        catch
+        {
+            // Fall back to identifying NetEase's top-level windows below.
+        }
+
+        // Some hosts cannot enumerate other processes by name in their
+        // sandboxed process view, while their windows are still enumerable.
+        // NetEase's top-level classes are stable enough to recover its PID.
+        try
+        {
+            EnumWindows(
+                (handle, _) =>
+                {
+                    var className = new StringBuilder(96);
+                    GetClassNameW(handle, className, className.Capacity);
+                    var name = className.ToString();
+                    if (name is "OrpheusBrowserHost" or "MiniPlayer" or "DesktopLyrics" or "icon"
+                        || name.StartsWith("OrpheusShadow", StringComparison.OrdinalIgnoreCase))
+                    {
+                        GetWindowThreadProcessId(handle, out var processId);
+                        if (processId != 0)
+                        {
+                            result.Add(processId);
+                        }
+                    }
+
+                    return true;
+                },
+                IntPtr.Zero);
+        }
+        catch
+        {
+            // No window fallback available.
+        }
+
+        return result;
+    }
+
+    private static string GetWindowClassName(IntPtr handle)
+    {
+        try
+        {
+            var builder = new StringBuilder(96);
+            GetClassNameW(handle, builder, builder.Capacity);
+            return builder.ToString();
+        }
+        catch
+        {
+            return string.Empty;
+        }
+    }
+
+    private static bool IsShadowClassName(string name) =>
+        name.Contains("Shadow", StringComparison.OrdinalIgnoreCase);
+
+    private static void CaptureLayerState(WindowState state, IntPtr handle)
+    {
+        state.WasLayered = (state.OriginalExStyle & WsExLayered) != 0;
+        state.OriginalAlpha = 255;
+        state.OriginalLayerFlags = LwaAlpha;
+        if (state.WasLayered
+            && GetLayeredWindowAttributes(handle, out _, out var alpha, out var flags))
+        {
+            state.OriginalAlpha = alpha;
+            state.OriginalLayerFlags = flags;
+        }
+    }
+
+    private static bool ShouldGhostWindow(IntPtr handle)
+    {
+        var name = GetWindowClassName(handle);
+        return name is "OrpheusBrowserHost" or "MiniPlayer"
+            || IsShadowClassName(name);
+    }
+
+    private static bool TryGhost(IntPtr handle)
+    {
+        try
+        {
+            if (!IsWindow(handle))
+            {
+                return false;
+            }
+
+            var exStyle = GetWindowLongPtrW(handle, GwlExStyle).ToInt64();
+            if ((exStyle & WsExLayered) == 0)
+            {
+                SetWindowLongPtrW(handle, GwlExStyle, new IntPtr(exStyle | WsExLayered));
+            }
+
+            if (!SetLayeredWindowAttributes(handle, 0, 0, LwaAlpha))
+            {
+                if ((exStyle & WsExLayered) == 0)
+                {
+                    SetWindowLongPtrW(handle, GwlExStyle, new IntPtr(exStyle));
+                }
+
+                return false;
+            }
+
+            SetWindowPos(
+                handle,
+                IntPtr.Zero,
+                0,
+                0,
+                0,
+                0,
+                SwpNoMove | SwpNoSize | SwpNoZOrder | SwpNoActivate | SwpFramechanged);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void RestoreGhost(IntPtr handle, WindowState state)
+    {
+        try
+        {
+            if (state.WasLayered)
+            {
+                SetLayeredWindowAttributes(handle, 0, state.OriginalAlpha, state.OriginalLayerFlags);
+            }
+
+            SetWindowLongPtrW(handle, GwlExStyle, new IntPtr(state.OriginalExStyle));
+            SetWindowPos(
+                handle,
+                IntPtr.Zero,
+                0,
+                0,
+                0,
+                0,
+                SwpNoMove | SwpNoSize | SwpNoZOrder | SwpNoActivate | SwpFramechanged);
+        }
+        catch
+        {
+            // Best-effort restore.
+        }
+    }
+
+    private static void MuteShadowWindows(HashSet<uint> processIds)
+    {
+        try
+        {
+            var ids = processIds.ToArray();
+            EnumWindows(
+                (handle, _) =>
+                {
+                    GetWindowThreadProcessId(handle, out var processId);
+                    if (Array.IndexOf(ids, processId) >= 0
+                        && IsShadowClassName(GetWindowClassName(handle)))
+                    {
+                        ApplyEmptyRegion(handle);
+                    }
+
+                    return true;
+                },
+                IntPtr.Zero);
+        }
+        catch
+        {
+            // Border suppression is best-effort.
+        }
+    }
+
+    private static bool IsCloudmusicWindow(IntPtr handle, uint[] processIds)
+    {
+        if (handle == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        GetWindowThreadProcessId(handle, out var processId);
+        return Array.IndexOf(processIds, processId) >= 0;
+    }
+
+    private static bool ForceForeground(IntPtr target)
+    {
+        if (target == IntPtr.Zero || !IsWindow(target))
+        {
+            return false;
+        }
+
+        if (GetForegroundWindow() == target)
+        {
+            return true;
+        }
+
+        var currentThread = GetCurrentThreadId();
+        var targetThread = GetWindowThreadProcessId(target, out _);
+        var foreground = GetForegroundWindow();
+        var foregroundThread = GetWindowThreadProcessId(foreground, out _);
+        var attachedForeground = foregroundThread != 0 && AttachThreadInput(currentThread, foregroundThread, true);
+        var attachedTarget = targetThread != 0 && targetThread != foregroundThread
+            && AttachThreadInput(currentThread, targetThread, true);
+        try
+        {
+            BringWindowToTop(target);
+            SetForegroundWindow(target);
+        }
+        finally
+        {
+            if (attachedTarget)
+            {
+                AttachThreadInput(currentThread, targetThread, false);
+            }
+
+            if (attachedForeground)
+            {
+                AttachThreadInput(currentThread, foregroundThread, false);
+            }
+        }
+
+        return GetForegroundWindow() == target;
+    }
+
+    private sealed class GuardContext
+    {
+        public readonly object Sync = new();
+        public readonly Dictionary<IntPtr, WindowState> Windows = new();
+        public readonly HashSet<uint> ProcessIds = new();
+        public IntPtr ForegroundBefore;
+        public long LastSeekTicks;
+        public bool GuardStarted;
+        public bool LockedForeground;
+    }
+
+    private sealed class WindowState
+    {
+        public bool WasVisible;
+        public bool WasIconic;
+        public long OriginalExStyle;
+        public bool StyleCaptured;
+        public bool AddedNoActivate;
+        public bool IsShadow;
+        public bool WasLayered;
+        public byte OriginalAlpha;
+        public uint OriginalLayerFlags;
+        public bool GhostApplied;
+        public bool RegionBlinded;
+    }
+}

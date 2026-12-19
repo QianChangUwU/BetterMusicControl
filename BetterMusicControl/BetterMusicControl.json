@@ -1,0 +1,26 @@
+{
+  "Author": "xiaozi",
+  "Name": "BetterMusicControl",
+  "InternalName": "BetterMusicControl",
+  "AssemblyVersion": "1.0.0.0",
+  "Description": "在游戏内显示一个迷你音乐播放器，通过Windows系统媒体会话(SMTC)控制电脑上的音乐播放器，无需切出游戏即可实现播放 / 暂停、上下曲、音量调节、实时歌词、黑胶动画、播放列表 / 进度跳转 / 播放模式切换。\n支持浅色磨砂与暗夜黑胶双主题，支持过场动画 / GPose / 战斗自动隐藏。",
+  "Punchline": "游戏内迷你音乐播放器与实时桌面歌词",
+  "ApplicableVersion": "any",
+  "DalamudApiLevel": 15,
+  "Tags": [
+    "music",
+    "media",
+    "overlay",
+    "lyrics",
+    "netease",
+    "qqmusic",
+    "spotify",
+    "ui"
+  ],
+  "CategoryTags": [
+    "UI"
+  ],
+  "RepoUrl": "https://github.com/XiaoziTAT/BetterMusicControl",
+  "IconUrl": "https://raw.githubusercontent.com/XiaoziTAT/BetterMusicControl/main/assets/icon.png",
+  "AcceptsFeedback": true
+}

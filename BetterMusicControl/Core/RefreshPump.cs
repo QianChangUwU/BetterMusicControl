@@ -1,0 +1,131 @@
+namespace BetterMusicControl.Core;
+
+/// <summary>
+/// A single-flight refresh loop. A semaphore of capacity one coalesces wake
+/// requests: pulses while the callback is running cause exactly one immediate
+/// follow-up refresh, never a concurrent one. Pulses while waiting wake the
+/// delay early. Interval starts only after a refresh finishes.
+/// </summary>
+public sealed class RefreshPump
+{
+    private readonly Func<CancellationToken, Task> refresh;
+    private readonly Func<int> intervalMilliseconds;
+    private readonly SemaphoreSlim wake = new(0, 1);
+    private readonly CancellationTokenSource stopSource = new();
+    private Task? loopTask;
+    private int started;
+    private int stopped;
+    private int refreshCount;
+
+    public RefreshPump(Func<CancellationToken, Task> refresh, Func<int> intervalMilliseconds)
+    {
+        this.refresh = refresh ?? throw new ArgumentNullException(nameof(refresh));
+        this.intervalMilliseconds = intervalMilliseconds ?? throw new ArgumentNullException(nameof(intervalMilliseconds));
+    }
+
+    public int RefreshCount => Volatile.Read(ref refreshCount);
+
+    public bool IsRunning => loopTask is { IsCompleted: false };
+
+    public void Start()
+    {
+        if (Interlocked.Exchange(ref started, 1) != 0)
+        {
+            throw new InvalidOperationException("The refresh pump has already been started.");
+        }
+
+        if (Volatile.Read(ref stopped) != 0)
+        {
+            return;
+        }
+
+        loopTask = Task.Run(() => RunAsync(stopSource.Token));
+    }
+
+    public void Pulse()
+    {
+        if (Volatile.Read(ref stopped) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            wake.Release();
+        }
+        catch (SemaphoreFullException)
+        {
+            // A wake-up is already pending. Several requests coalesce into one.
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    public void Cancel()
+    {
+        try
+        {
+            stopSource.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    public async Task StopAsync()
+    {
+        if (Interlocked.Exchange(ref stopped, 1) != 0)
+        {
+            return;
+        }
+
+        stopSource.Cancel();
+        var task = loopTask;
+        if (task != null)
+        {
+            try
+            {
+                await task.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        }
+
+        wake.Dispose();
+        stopSource.Dispose();
+    }
+
+    private async Task RunAsync(CancellationToken token)
+    {
+        while (!token.IsCancellationRequested)
+        {
+            Interlocked.Increment(ref refreshCount);
+
+            try
+            {
+                await refresh(token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                break;
+            }
+            catch
+            {
+                // A bad refresh must not kill the polling loop. The owner is
+                // responsible for publishing an error snapshot.
+            }
+
+            var delay = Math.Max(1, intervalMilliseconds());
+            try
+            {
+                await wake.WaitAsync(TimeSpan.FromMilliseconds(delay), token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+        }
+    }
+}

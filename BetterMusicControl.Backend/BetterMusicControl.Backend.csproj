@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+    <PropertyGroup>
+        <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+        <TargetPlatformMinVersion>10.0.17763.0</TargetPlatformMinVersion>
+        <UseWindowsForms>true</UseWindowsForms>
+        <ImplicitUsings>enable</ImplicitUsings>
+        <Nullable>enable</Nullable>
+        <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+        <LangVersion>preview</LangVersion>
+        <AssemblyName>BetterMusicControl.Backend</AssemblyName>
+        <RootNamespace>BetterMusicControl.Backend</RootNamespace>
+        <Deterministic>true</Deterministic>
+        <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
+        <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
+        <DebugType Condition="'$(Configuration)' != 'Release'">embedded</DebugType>
+        <DebugSymbols Condition="'$(Configuration)' == 'Release'">false</DebugSymbols>
+        <DebugSymbols Condition="'$(Configuration)' != 'Release'">true</DebugSymbols>
+        <Optimize>true</Optimize>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <Compile Include="..\BetterMusicControl\Core\MediaState.cs" Link="Core\MediaState.cs" />
+        <Compile Include="..\BetterMusicControl\Core\MediaControlKind.cs" Link="Core\MediaControlKind.cs" />
+        <Compile Include="..\BetterMusicControl\Core\MediaTimeline.cs" Link="Core\MediaTimeline.cs" />
+        <Compile Include="..\BetterMusicControl\Core\PlayerOptions.cs" Link="Core\PlayerOptions.cs" />
+        <Compile Include="..\BetterMusicControl\Core\PlaylistSnapshot.cs" Link="Core\PlaylistSnapshot.cs" />
+    </ItemGroup>
+
+</Project>

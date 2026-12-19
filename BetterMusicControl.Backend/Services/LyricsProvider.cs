@@ -1,0 +1,804 @@
+using System.Globalization;
+using System.Net.Http;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+namespace BetterMusicControl.Services;
+
+/// <summary>
+/// Fetches time-synced lyrics from NetEase's public lyric endpoints. Requests
+/// are coalesced per track and run in the background; a network failure simply
+/// leaves the UI showing the track title and artist.
+/// </summary>
+internal sealed class LyricsProvider
+{
+    private static readonly HttpClient Http = CreateHttpClient();
+    private static readonly SemaphoreSlim HttpGate = new(1, 1);
+    private static DateTime lastHttpAtUtc = DateTime.MinValue;
+    private static readonly TimeSpan HttpSpacing = TimeSpan.FromMilliseconds(300);
+
+    private const string SearchEndpoint =
+        "https://music.163.com/api/search/get?s={0}&type=1&limit=8&offset=0";
+    private const string CloudSearchEndpoint =
+        "https://music.163.com/api/cloudsearch/pc?s={0}&type=1&limit=8&offset=0";
+
+    private static readonly Regex[] CreditLinePatterns =
+    [
+        new(@"^\s*(作词|作詞|作曲|编曲|編曲|制作人|製作人|制作|製作|监制|監製|混音|母带|母帶|录音|錄音|和声|和聲|配唱|演唱|原唱|出品|发行|發行|企划|企劃|统筹|統籌|策划|策劃|营销|營銷|版权|版權|词|詞|曲|编|編)\s*[:：]", RegexOptions.Compiled | RegexOptions.CultureInvariant),
+        new(@"^\s*(lyrics?|lyricist|words?|music|composer|arranger|arrangement|producer|produced|mixing|mixed|mastering|mastered|recording|recorded|vocals?|performed|written|engineer(?:ed|ing)?|studio|op|sp|isrc)\b[^:：\r\n]{0,24}[:：]", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant),
+        new(@"^\s*(lyrics?|words?|music|composer|arranger|arrangement|producer|produced|mixing|mixed|mastering|mastered|recording|recorded|performed|written)\s+by\b", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant),
+    ];
+
+    private static readonly string[] NonVocalTitleTokens =
+    [
+        "off vocal", "off-vocal", "offvocal", "instrumental", "karaoke",
+        "backing track", "inst.", "inst版", "纯音乐", "純音樂", "伴奏", "消音", "去人声", "去人聲",
+    ];
+
+    private readonly object gate = new();
+    private readonly Dictionary<string, LyricTrack> cache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, TimeSpan> durations = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> loading = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, DateTime> failedAt = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, int> requestVersions = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> loadingSongIds = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> loadedSongIds = new(StringComparer.OrdinalIgnoreCase);
+
+    public void Request(string? title, string? artist)
+    {
+        if (string.IsNullOrWhiteSpace(title))
+        {
+            return;
+        }
+
+        var key = Key(title, artist);
+        var version = 0;
+        lock (gate)
+        {
+            if (loadingSongIds.ContainsKey(key) || cache.ContainsKey(key) || loading.Contains(key))
+            {
+                return;
+            }
+
+            if (failedAt.TryGetValue(key, out var failed)
+                && DateTime.UtcNow - failed < TimeSpan.FromSeconds(30))
+            {
+                return;
+            }
+
+            version = NextRequestVersion(key);
+            loading.Add(key);
+        }
+
+        _ = Task.Run(() => FetchAsync(key, title, artist ?? string.Empty, version));
+    }
+
+    public void RequestBySongId(string songId, string? title, string? artist)
+    {
+        if (string.IsNullOrWhiteSpace(title)
+            || string.IsNullOrWhiteSpace(songId)
+            || !songId.All(char.IsDigit))
+        {
+            Request(title, artist);
+            return;
+        }
+
+        var key = Key(title, artist);
+        lock (gate)
+        {
+            if (loadedSongIds.TryGetValue(key, out var loadedId) && loadedId == songId)
+            {
+                return;
+            }
+
+            if (loadingSongIds.TryGetValue(key, out var pendingId) && pendingId == songId)
+            {
+                return;
+            }
+
+            if (!loadingSongIds.ContainsKey(key)
+                && failedAt.TryGetValue(key, out var failed)
+                && DateTime.UtcNow - failed < TimeSpan.FromSeconds(30))
+            {
+                return;
+            }
+
+            loadingSongIds[key] = songId;
+            var version = NextRequestVersion(key);
+            _ = Task.Run(() => FetchBySongIdAsync(key, songId, title, artist ?? string.Empty, version));
+        }
+    }
+
+    private int NextRequestVersion(string key)
+    {
+        requestVersions.TryGetValue(key, out var version);
+        version++;
+        requestVersions[key] = version;
+        return version;
+    }
+
+    public string GetCurrentLine(string? title, string? artist, TimeSpan position)
+    {
+        if (string.IsNullOrWhiteSpace(title))
+        {
+            return string.Empty;
+        }
+
+        var key = Key(title, artist);
+        lock (gate)
+        {
+            return cache.TryGetValue(key, out var track) ? track.LineAt(position) : string.Empty;
+        }
+    }
+
+    public bool TryGetDuration(string? title, string? artist, out TimeSpan duration)
+    {
+        duration = default;
+        if (string.IsNullOrWhiteSpace(title))
+        {
+            return false;
+        }
+
+        lock (gate)
+        {
+            return durations.TryGetValue(Key(title, artist), out duration)
+                && duration > TimeSpan.Zero;
+        }
+    }
+
+    private async Task FetchAsync(string key, string title, string artist, int version)
+    {
+        LyricTrack? track = null;
+        TimeSpan? metadataDuration = null;
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            var queries = new[]
+            {
+                title + " " + artist,
+                title,
+            };
+            var candidates = new Dictionary<long, (int Score, bool ArtistMatch, int DurationMs)>();
+            foreach (var rawQuery in queries)
+            {
+                var query = Uri.EscapeDataString(rawQuery.Trim());
+                foreach (var template in new[] { SearchEndpoint, CloudSearchEndpoint })
+                {
+                    try
+                    {
+                        var searchUrl = string.Format(CultureInfo.InvariantCulture, template, query);
+                        var json = await GetStringLimitedAsync(searchUrl, timeout.Token).ConfigureAwait(false);
+                        var parsed = PickSongs(json, title, artist);
+                        if (parsed.Count == 0)
+                        {
+                            continue;
+                        }
+
+                        foreach (var (songId, score, artistMatch, durationMs) in parsed.Take(10))
+                        {
+                            if (!candidates.TryGetValue(songId, out var existing)
+                                || (artistMatch && !existing.ArtistMatch)
+                                || (artistMatch == existing.ArtistMatch && score > existing.Score))
+                            {
+                                candidates[songId] = (score, artistMatch, durationMs);
+                            }
+                        }
+
+                        break;
+                    }
+                    catch (Exception)
+                    {
+                        if (timeout.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                    }
+                }
+            }
+
+            // Try all artist-matched songs (from both search variants) before
+            // title-only covers. NetEase often returns unrelated covers first
+            // for a long "title + artist" query.
+            var ordered = candidates
+                .OrderByDescending(item => item.Value.ArtistMatch)
+                .ThenByDescending(item => item.Value.Score)
+                .ThenBy(item => item.Key)
+                .ToList();
+            var durationEntry = ordered.FirstOrDefault(item => item.Value.ArtistMatch && item.Value.DurationMs > 0);
+            if (durationEntry.Value.DurationMs <= 0)
+            {
+                durationEntry = ordered.FirstOrDefault(item => item.Value.DurationMs > 0);
+            }
+
+            if (durationEntry.Value.DurationMs > 0)
+            {
+                metadataDuration = TimeSpan.FromMilliseconds(durationEntry.Value.DurationMs);
+            }
+
+            foreach (var (songId, _) in ordered.Take(14))
+            {
+                try
+                {
+                    var lyricUrl = $"https://music.163.com/api/song/lyric?id={songId}&lv=-1&kv=-1&tv=-1";
+                    var lyricJson = await GetStringLimitedAsync(lyricUrl, timeout.Token).ConfigureAwait(false);
+                    using var document = JsonDocument.Parse(lyricJson);
+                    if (document.RootElement.TryGetProperty("lrc", out var lrc)
+                        && lrc.TryGetProperty("lyric", out var text))
+                    {
+                        track = ParseLrc(text.GetString() ?? string.Empty);
+                        if (track.LineCount > 0)
+                        {
+                            break;
+                        }
+                    }
+                }
+                catch (Exception)
+                {
+                    if (timeout.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                }
+            }
+        }
+        catch
+        {
+        }
+        finally
+        {
+            lock (gate)
+            {
+                loading.Remove(key);
+                if (requestVersions.TryGetValue(key, out var currentVersion) && currentVersion == version)
+                {
+                    if (metadataDuration is { } resolvedDuration)
+                    {
+                        if (durations.Count >= 64)
+                        {
+                            durations.Clear();
+                        }
+
+                        durations[key] = resolvedDuration;
+                    }
+
+                    if (track != null)
+                    {
+                        if (cache.Count >= 64)
+                        {
+                            cache.Clear();
+                        }
+
+                        cache[key] = track;
+                        failedAt.Remove(key);
+                    }
+                    else
+                    {
+                        failedAt[key] = DateTime.UtcNow;
+                    }
+                }
+            }
+        }
+    }
+
+    private async Task FetchBySongIdAsync(
+        string key,
+        string songId,
+        string title,
+        string artist,
+        int version)
+    {
+        LyricTrack? track = null;
+        TimeSpan? metadataDuration = null;
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            try
+            {
+                var lyricUrl = $"https://music.163.com/api/song/lyric?id={songId}&lv=-1&kv=-1&tv=-1";
+                var lyricJson = await GetStringLimitedAsync(lyricUrl, timeout.Token).ConfigureAwait(false);
+                using var document = JsonDocument.Parse(lyricJson);
+                if (document.RootElement.TryGetProperty("lrc", out var lrc)
+                    && lrc.TryGetProperty("lyric", out var text))
+                {
+                    track = ParseLrc(text.GetString() ?? string.Empty);
+                }
+            }
+            catch (Exception)
+            {
+                if (timeout.IsCancellationRequested)
+                {
+                    throw;
+                }
+            }
+
+            try
+            {
+                var detailUrl = $"https://music.163.com/api/song/detail?ids=[{songId}]";
+                var detailJson = await GetStringLimitedAsync(detailUrl, timeout.Token).ConfigureAwait(false);
+                using var detailDocument = JsonDocument.Parse(detailJson);
+                if (detailDocument.RootElement.TryGetProperty("songs", out var songs)
+                    && songs.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var song in songs.EnumerateArray())
+                    {
+                        if (song.TryGetProperty("duration", out var durationElement)
+                            && durationElement.ValueKind == JsonValueKind.Number
+                            && durationElement.TryGetInt64(out var durationMs)
+                            && durationMs > 0)
+                        {
+                            metadataDuration = TimeSpan.FromMilliseconds(durationMs);
+                        }
+
+                        break;
+                    }
+                }
+            }
+            catch (Exception)
+            {
+                if (timeout.IsCancellationRequested)
+                {
+                    throw;
+                }
+            }
+        }
+        catch
+        {
+        }
+        finally
+        {
+            lock (gate)
+            {
+                if (requestVersions.TryGetValue(key, out var currentVersion) && currentVersion == version)
+                {
+                    loadingSongIds.Remove(key);
+                    if (metadataDuration is { } resolvedDuration)
+                    {
+                        if (durations.Count >= 64)
+                        {
+                            durations.Clear();
+                        }
+
+                        durations[key] = resolvedDuration;
+                    }
+
+                    if (track is { LineCount: > 0 })
+                    {
+                        if (cache.Count >= 64)
+                        {
+                            cache.Clear();
+                        }
+
+                        cache[key] = track;
+                        loadedSongIds[key] = songId;
+                        failedAt.Remove(key);
+                    }
+                    else
+                    {
+                        failedAt[key] = DateTime.UtcNow;
+                    }
+                }
+            }
+        }
+    }
+
+    private static async Task<string> GetStringLimitedAsync(string url, CancellationToken token)
+    {
+        await HttpGate.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            var wait = HttpSpacing - (DateTime.UtcNow - lastHttpAtUtc);
+            if (wait > TimeSpan.Zero)
+            {
+                await Task.Delay(wait, token).ConfigureAwait(false);
+            }
+
+            var text = await Http.GetStringAsync(url, token).ConfigureAwait(false);
+            lastHttpAtUtc = DateTime.UtcNow;
+            return text;
+        }
+        finally
+        {
+            HttpGate.Release();
+        }
+    }
+
+    private static List<(long Id, int Score, bool ArtistMatch, int DurationMs)> PickSongs(string json, string title, string artist)
+    {
+        var resultItems = new List<(long Id, int Score, bool ArtistMatch, int DurationMs)>();
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            if (!document.RootElement.TryGetProperty("result", out var resultElement)
+                || !resultElement.TryGetProperty("songs", out var songs)
+                || songs.ValueKind != JsonValueKind.Array)
+            {
+                return resultItems;
+            }
+
+            var normalizedTitle = Normalize(title);
+            foreach (var song in songs.EnumerateArray())
+            {
+                if (!song.TryGetProperty("id", out var idElement))
+                {
+                    continue;
+                }
+
+                var id = idElement.GetInt64();
+                var name = song.TryGetProperty("name", out var nameElement)
+                    ? nameElement.GetString() ?? string.Empty
+                    : string.Empty;
+                var artistNames = new List<string>();
+                var artistArray = song.TryGetProperty("artists", out var legacyArtists)
+                    ? legacyArtists
+                    : song.TryGetProperty("ar", out var cloudArtists) ? cloudArtists : default;
+                if (artistArray.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var item in artistArray.EnumerateArray())
+                    {
+                        if (item.TryGetProperty("name", out var artistName))
+                        {
+                            var nameText = artistName.GetString();
+                            if (!string.IsNullOrWhiteSpace(nameText))
+                            {
+                                artistNames.Add(nameText);
+                            }
+                        }
+                    }
+                }
+
+                long durationMs = 0;
+                if (song.TryGetProperty("duration", out var legacyDuration))
+                {
+                    durationMs = legacyDuration.ValueKind == JsonValueKind.Number ? legacyDuration.GetInt64() : 0;
+                }
+                else if (song.TryGetProperty("dt", out var cloudDuration))
+                {
+                    durationMs = cloudDuration.ValueKind == JsonValueKind.Number ? cloudDuration.GetInt64() : 0;
+                }
+
+                var candidateTitle = Normalize(name);
+                var titleMatches = normalizedTitle.Length > 0
+                    && candidateTitle.Length > 0
+                    && (candidateTitle == normalizedTitle
+                        || candidateTitle.Contains(normalizedTitle, StringComparison.Ordinal)
+                        || normalizedTitle.Contains(candidateTitle, StringComparison.Ordinal));
+                if (!titleMatches)
+                {
+                    // A same-artist unrelated song is not a lyric match. Without
+                    // this guard the fallback query accepted e.g. "Bunny Jump"
+                    // for "PONPONPON (gigaP arrange ver)" merely because both
+                    // were by Hanser.
+                    continue;
+                }
+
+                var score = Score(normalizedTitle, artist, candidateTitle, artistNames);
+                if (!LooksNonVocal(title) && LooksNonVocal(name))
+                {
+                    // An instrumental/off-vocal version found by the same
+                    // title+artist is only a last-resort candidate. Its LRC
+                    // usually contains just "作词/作曲/编曲" metadata.
+                    score -= 70;
+                }
+
+                if (score >= 30)
+                {
+                    resultItems.Add((id, score, ArtistsMatch(artist, artistNames), (int)Math.Clamp(durationMs, 0, int.MaxValue)));
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return resultItems.OrderByDescending(item => item.Score).ThenBy(item => item.Id).ToList();
+    }
+
+    private static int Score(string title, string artist, string candidateTitle, IReadOnlyList<string> candidateArtists)
+    {
+        var score = 0;
+        if (title.Length > 0 && candidateTitle.Length > 0)
+        {
+            if (title == candidateTitle)
+            {
+                score += 100;
+            }
+            else if (candidateTitle.Contains(title, StringComparison.Ordinal)
+                     || title.Contains(candidateTitle, StringComparison.Ordinal))
+            {
+                score += 50;
+            }
+        }
+
+        if (ArtistsMatch(artist, candidateArtists))
+        {
+            score += 35;
+        }
+
+        return score;
+    }
+
+    private static LyricTrack ParseLrc(string lrc)
+    {
+        var entries = new List<(TimeSpan Time, string Text)>();
+        foreach (var rawLine in lrc.Split('\n'))
+        {
+            var line = rawLine.Trim();
+            if (line.Length == 0)
+            {
+                continue;
+            }
+
+            var position = 0;
+            var timestamps = new List<TimeSpan>();
+            while (position < line.Length && line[position] == '[')
+            {
+                var close = line.IndexOf(']', position + 1);
+                if (close < 0)
+                {
+                    break;
+                }
+
+                if (TryParseTimestamp(line.AsSpan(position + 1, close - position - 1), out var timestamp))
+                {
+                    timestamps.Add(timestamp);
+                }
+
+                position = close + 1;
+            }
+
+            if (timestamps.Count == 0)
+            {
+                continue;
+            }
+
+            var text = line[position..].Trim();
+            if (text.Length == 0)
+            {
+                continue;
+            }
+
+            if (text.Contains("纯音乐，请欣赏", StringComparison.Ordinal)
+                || text.Contains("纯音乐,请欣赏", StringComparison.Ordinal)
+                || text.Contains("暂无歌词", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (IsCreditLine(text))
+            {
+                // Metadata lines are not sung lyrics. Ignoring them also lets
+                // the candidate loop reject an Off Vocal version whose LRC has
+                // only 作词/作曲/编曲 + 纯音乐.
+                continue;
+            }
+
+            foreach (var timestamp in timestamps)
+            {
+                entries.Add((timestamp, text));
+            }
+        }
+
+        entries.Sort(static (left, right) => left.Time.CompareTo(right.Time));
+        return entries.Count == 0 ? LyricTrack.Empty : new LyricTrack(entries);
+    }
+
+    private static bool TryParseTimestamp(ReadOnlySpan<char> tag, out TimeSpan timestamp)
+    {
+        timestamp = default;
+        var text = tag.ToString().Replace(',', '.');
+        var parts = text.Split(':');
+        if (parts.Length is < 2 or > 3
+            || !int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var minutes)
+            || minutes < 0)
+        {
+            return false;
+        }
+
+        var secondsText = parts.Length == 3 ? parts[1] + "." + parts[2] : parts[1];
+        if (!double.TryParse(secondsText, NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds)
+            || !double.IsFinite(seconds)
+            || seconds < 0
+            || seconds >= 60)
+        {
+            return false;
+        }
+
+        try
+        {
+            timestamp = TimeSpan.FromMinutes(minutes) + TimeSpan.FromSeconds(seconds);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool ArtistsMatch(string stateArtist, IReadOnlyList<string> candidateArtists)
+    {
+        if (string.IsNullOrWhiteSpace(stateArtist) || candidateArtists.Count == 0)
+        {
+            return false;
+        }
+
+        var stateForms = ArtistForms(stateArtist);
+        if (stateForms.Count == 0)
+        {
+            return false;
+        }
+
+        foreach (var candidate in candidateArtists)
+        {
+            foreach (var candidateForm in ArtistForms(candidate))
+            {
+                foreach (var form in stateForms)
+                {
+                    if (form.Contains(candidateForm, StringComparison.Ordinal)
+                        || candidateForm.Contains(form, StringComparison.Ordinal))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static List<string> ArtistForms(string artist)
+    {
+        var forms = new List<string>();
+        foreach (var part in artist.Split(
+                     ['/', '&', ',', '、', ';', '，'],
+                     StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var stripped = Normalize(part);
+            var full = Normalize(part, stripBrackets: false);
+            if (stripped.Length >= 2)
+            {
+                forms.Add(stripped);
+            }
+
+            if (full.Length >= 2)
+            {
+                forms.Add(full);
+            }
+        }
+
+        return forms;
+    }
+
+    private static string Normalize(string? value, bool stripBrackets = true)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return string.Empty;
+        }
+
+        var builder = new StringBuilder(value.Length);
+        var bracketDepth = 0;
+        foreach (var character in value)
+        {
+            if (stripBrackets && character is '(' or '（' or '[' or '【')
+            {
+                bracketDepth++;
+                continue;
+            }
+
+            if (stripBrackets && character is ')' or '）' or ']' or '】')
+            {
+                if (bracketDepth > 0)
+                {
+                    bracketDepth--;
+                }
+
+                continue;
+            }
+
+            if (bracketDepth > 0)
+            {
+                continue;
+            }
+
+            if (char.IsLetterOrDigit(character))
+            {
+                builder.Append(char.ToLowerInvariant(character));
+            }
+        }
+
+        return builder.ToString();
+    }
+
+    private static bool IsCreditLine(string text)
+    {
+        foreach (var pattern in CreditLinePatterns)
+        {
+            if (pattern.IsMatch(text))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool LooksNonVocal(string? title)
+    {
+        if (string.IsNullOrWhiteSpace(title))
+        {
+            return false;
+        }
+
+        var lower = title.ToLowerInvariant();
+        foreach (var token in NonVocalTitleTokens)
+        {
+            if (lower.Contains(token, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string Key(string title, string? artist) =>
+        title.Trim().ToLowerInvariant() + "\u001f" + (artist ?? string.Empty).Trim().ToLowerInvariant();
+
+    private static HttpClient CreateHttpClient()
+    {
+        var client = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+        client.DefaultRequestHeaders.UserAgent.ParseAdd(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36");
+        client.DefaultRequestHeaders.Referrer = new Uri("https://music.163.com/");
+        return client;
+    }
+
+    private sealed class LyricTrack
+    {
+        public static readonly LyricTrack Empty = new([]);
+
+        private readonly TimeSpan[] times;
+        private readonly string[] lines;
+
+        public LyricTrack(IReadOnlyList<(TimeSpan Time, string Text)> entries)
+        {
+            times = new TimeSpan[entries.Count];
+            lines = new string[entries.Count];
+            for (var i = 0; i < entries.Count; i++)
+            {
+                times[i] = entries[i].Time;
+                lines[i] = entries[i].Text;
+            }
+        }
+
+        public int LineCount => times.Length;
+
+        public string LineAt(TimeSpan position)
+        {
+            if (times.Length == 0)
+            {
+                return string.Empty;
+            }
+
+            var low = 0;
+            var high = times.Length - 1;
+            var found = -1;
+            while (low <= high)
+            {
+                var middle = (low + high) >>> 1;
+                if (times[middle] <= position)
+                {
+                    found = middle;
+                    low = middle + 1;
+                }
+                else
+                {
+                    high = middle - 1;
+                }
+            }
+
+            return found >= 0 ? lines[found] : string.Empty;
+        }
+    }
+}

@@ -1,0 +1,64 @@
+<Project Sdk="Dalamud.CN.NET.Sdk/15.0.0">
+
+    <PropertyGroup>
+        <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+        <TargetPlatformMinVersion>10.0.17763.0</TargetPlatformMinVersion>
+        <ImplicitUsings>true</ImplicitUsings>
+        <Nullable>enable</Nullable>
+        <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+        <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
+        <SatelliteResourceLanguages>xxx</SatelliteResourceLanguages>
+        <AssemblyName>BetterMusicControl</AssemblyName>
+        <RootNamespace>BetterMusicControl</RootNamespace>
+        <Version>1.0.0.0</Version>
+        <Authors>xiaozi</Authors>
+        <Description>精致的 FFXIV 游戏内迷你音乐控制悬浮窗，支持歌词显示、黑胶特效、网易云完整歌单/进度跳转/播放模式与 QQ 音乐等 SMTC 播放器控制。</Description>
+        <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
+        <DebugType Condition="'$(Configuration)' != 'Release'">embedded</DebugType>
+        <DebugSymbols Condition="'$(Configuration)' == 'Release'">false</DebugSymbols>
+        <DebugSymbols Condition="'$(Configuration)' != 'Release'">true</DebugSymbols>
+        <Optimize>true</Optimize>
+        <LangVersion>preview</LangVersion>
+        <Deterministic>true</Deterministic>
+        <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
+        <NoWarn>$(NoWarn);CA2255</NoWarn>
+        <Use_DalamudPackager>true</Use_DalamudPackager>
+        <!-- Fall back to global XIVLauncher hooks when CN hooks are not present. -->
+        <DalamudLibPath Condition="'$(DalamudLibPath)' != '' and !Exists('$(DalamudLibPath)') and Exists('$(APPDATA)\XIVLauncher\addon\Hooks\dev\')">$(APPDATA)\XIVLauncher\addon\Hooks\dev\</DalamudLibPath>
+        <AssemblySearchPaths Condition="'$(DalamudLibPath)' != ''">$(AssemblySearchPaths);$(DalamudLibPath)</AssemblySearchPaths>
+        <!-- DalamudPackager ships WinRT.Runtime.dll and Microsoft.Windows.SDK.NET.dll
+             alongside BetterMusicControl.dll automatically; no duplicate embed needed. -->
+        <EmbedWinRTDependencies Condition="'$(EmbedWinRTDependencies)' == ''">false</EmbedWinRTDependencies>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <Content Include="images\icon.png">
+            <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+        </Content>
+    </ItemGroup>
+
+    <ItemGroup>
+        <ProjectReference Include="..\BetterMusicControl.Backend\BetterMusicControl.Backend.csproj"
+                          ReferenceOutputAssembly="false"
+                          Private="false"
+                          PrivateAssets="all" />
+        <EmbeddedResource Include="..\BetterMusicControl.Backend\bin\$(Configuration)\net10.0-windows10.0.19041.0\BetterMusicControl.Backend.dll">
+            <LogicalName>BetterMusicControl.Embedded.BetterMusicControl.Backend.dll</LogicalName>
+            <WithCulture>false</WithCulture>
+        </EmbeddedResource>
+    </ItemGroup>
+
+    <PropertyGroup Condition="'$(EmbedWinRTDependencies)' == 'true'">
+        <WindowsSdkNetRefVersion>10.0.19041.57</WindowsSdkNetRefVersion>
+        <WindowsSdkNetRefRoot>$(NuGetPackageRoot)microsoft.windows.sdk.net.ref\$(WindowsSdkNetRefVersion)\lib\net8.0\</WindowsSdkNetRefRoot>
+    </PropertyGroup>
+    <ItemGroup Condition="'$(EmbedWinRTDependencies)' == 'true'">
+        <EmbeddedResource Include="$(WindowsSdkNetRefRoot)WinRT.Runtime.dll">
+            <LogicalName>BetterMusicControl.Embedded.WinRT.Runtime.dll</LogicalName>
+        </EmbeddedResource>
+        <EmbeddedResource Include="$(WindowsSdkNetRefRoot)Microsoft.Windows.SDK.NET.dll">
+            <LogicalName>BetterMusicControl.Embedded.Microsoft.Windows.SDK.NET.dll</LogicalName>
+        </EmbeddedResource>
+    </ItemGroup>
+
+</Project>
