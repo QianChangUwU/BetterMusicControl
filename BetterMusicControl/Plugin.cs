@@ -68,7 +68,9 @@ public sealed class Plugin : IDalamudPlugin
         cacheDirectory = Path.Combine(PluginInterface.ConfigDirectory.FullName, "cover-cache");
         Directory.CreateDirectory(cacheDirectory);
 
-        backend = new BackendClient(cacheDirectory);
+        var pluginDirectory = PluginInterface.AssemblyLocation.DirectoryName;
+        EmbeddedDependencies.SetPluginDirectory(pluginDirectory);
+        backend = new BackendClient(cacheDirectory, pluginDirectory);
 
         OverlayWindow = new MusicOverlayWindow(this);
         ConfigWindow = new MusicConfigWindow(this);

@@ -5,12 +5,13 @@ using System.Runtime.Loader;
 namespace BetterMusicControl;
 
 /// <summary>
-/// Resolves embedded WinRT runtime assemblies into the Default ALC once per
-/// process so plugin reloads never collide with CsWinRT's global registration.
+/// Resolves WinRT runtime assemblies into the Default ALC once per process so
+/// plugin reloads never collide with CsWinRT's global registration.
 /// </summary>
 internal static class EmbeddedDependencies
 {
     private const string ResourcePrefix = "BetterMusicControl.Embedded.";
+    private static string? pluginDirectory;
 
     [ModuleInitializer]
     internal static void Initialize()
@@ -18,6 +19,14 @@ internal static class EmbeddedDependencies
         var assembly = typeof(EmbeddedDependencies).Assembly;
         var context = AssemblyLoadContext.GetLoadContext(assembly) ?? AssemblyLoadContext.Default;
         context.Resolving += (_, name) => Resolve(name);
+    }
+
+    internal static void SetPluginDirectory(string? directory)
+    {
+        if (!string.IsNullOrWhiteSpace(directory))
+        {
+            Volatile.Write(ref pluginDirectory, directory);
+        }
     }
 
     private static Assembly? Resolve(AssemblyName name)
@@ -59,15 +68,42 @@ internal static class EmbeddedDependencies
             return defaultContext.LoadFromStream(stream);
         }
 
-        if (!string.IsNullOrWhiteSpace(fallbackDirectory))
+        foreach (var directory in GetProbeDirectories(fallbackDirectory))
         {
-            var candidate = Path.Combine(fallbackDirectory, simpleName + ".dll");
+            var candidate = Path.Combine(directory, simpleName + ".dll");
             if (File.Exists(candidate))
             {
-                return defaultContext.LoadFromAssemblyPath(Path.GetFullPath(candidate));
+                using var fileStream = new FileStream(
+                    candidate,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete);
+                return defaultContext.LoadFromStream(fileStream);
             }
         }
 
         return null;
+    }
+
+    private static IEnumerable<string> GetProbeDirectories(string? fallbackDirectory)
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (!string.IsNullOrWhiteSpace(fallbackDirectory) && seen.Add(fallbackDirectory))
+        {
+            yield return fallbackDirectory;
+        }
+
+        var configured = Volatile.Read(ref pluginDirectory);
+        if (!string.IsNullOrWhiteSpace(configured) && seen.Add(configured))
+        {
+            yield return configured;
+        }
+
+        var assemblyDirectory = Path.GetDirectoryName(typeof(EmbeddedDependencies).Assembly.Location);
+        if (!string.IsNullOrWhiteSpace(assemblyDirectory) && seen.Add(assemblyDirectory))
+        {
+            yield return assemblyDirectory;
+        }
     }
 }

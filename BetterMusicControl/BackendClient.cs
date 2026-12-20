@@ -32,12 +32,14 @@ internal sealed class BackendClient : IDisposable
     private readonly MethodInfo disposeMethod;
     private readonly BackendLoadContext loadContext;
 
-    public BackendClient(string cacheDirectory)
+    public BackendClient(string cacheDirectory, string? pluginDirectory = null)
     {
         var moduleAssembly = typeof(BackendClient).Assembly;
         using var stream = moduleAssembly.GetManifestResourceStream(BackendResourceName)
             ?? throw new InvalidOperationException("Embedded WinRT backend is missing.");
-        var moduleDirectory = Path.GetDirectoryName(moduleAssembly.Location);
+        var moduleDirectory = !string.IsNullOrWhiteSpace(pluginDirectory)
+            ? pluginDirectory
+            : Path.GetDirectoryName(moduleAssembly.Location);
         loadContext = new BackendLoadContext(moduleDirectory);
         var backendAssembly = loadContext.LoadFromStream(stream);
         var backendType = backendAssembly.GetType(
