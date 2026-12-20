@@ -37,6 +37,24 @@ if (Test-Path -LiteralPath $iconPath) {
     }
 }
 
+# Verify required runtime dependencies are present inside latest.zip
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$verifyArchive = [System.IO.Compression.ZipFile]::OpenRead($outZip)
+try {
+    $requiredEntries = @(
+        'BetterMusicControl.dll',
+        'BetterMusicControl.json',
+        'Microsoft.Windows.SDK.NET.dll',
+        'WinRT.Runtime.dll'
+    )
+    $missing = @($requiredEntries | Where-Object { $null -eq $verifyArchive.GetEntry($_) })
+    if ($missing.Count -gt 0) {
+        throw "Release package is missing required files: $($missing -join ', ')"
+    }
+} finally {
+    $verifyArchive.Dispose()
+}
+
 $hash = (Get-FileHash -LiteralPath $outZip -Algorithm SHA256).Hash.ToLowerInvariant()
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [IO.File]::WriteAllText((Join-Path $dist 'latest.zip.sha256'), "$hash  latest.zip`n", $utf8NoBom)
