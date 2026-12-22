@@ -44,6 +44,7 @@ try {
     $requiredEntries = @(
         'BetterMusicControl.dll',
         'BetterMusicControl.json',
+        'images/icon.png',
         'Microsoft.Windows.SDK.NET.dll',
         'WinRT.Runtime.dll'
     )
