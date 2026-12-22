@@ -1,6 +1,7 @@
 using System.Text.Json;
 using BetterMusicControl.Core;
 using BetterMusicControl.Windows;
+using Dalamud.Bindings.ImGui;
 using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Game.Command;
 using Dalamud.Interface.Windowing;
@@ -24,7 +25,12 @@ public sealed class Plugin : IDalamudPlugin
     public Configuration Config { get; }
     public WindowSystem WindowSystem { get; } = new("BetterMusicControl");
 
+    internal OverlayFontManager FontManager { get; }
+    internal OverlayIconAtlas IconAtlas { get; }
+    internal GeminiSkinAssets SkinAssets { get; }
+    internal DeepSeekSkinAssets DeepSeekAssets { get; }
     internal MusicOverlayWindow OverlayWindow { get; }
+    internal MusicPlaylistWindow PlaylistWindow { get; }
     internal MusicConfigWindow ConfigWindow { get; }
 
     private readonly BackendClient backend;
@@ -72,9 +78,17 @@ public sealed class Plugin : IDalamudPlugin
         EmbeddedDependencies.SetPluginDirectory(pluginDirectory);
         backend = new BackendClient(cacheDirectory, pluginDirectory);
 
+        FontManager = new OverlayFontManager(PluginInterface.UiBuilder);
+        FontManager.EnsureBuilt(Config);
+        IconAtlas = new OverlayIconAtlas(TextureProvider);
+        SkinAssets = new GeminiSkinAssets(TextureProvider);
+        DeepSeekAssets = new DeepSeekSkinAssets(TextureProvider);
+
         OverlayWindow = new MusicOverlayWindow(this);
+        PlaylistWindow = new MusicPlaylistWindow(this);
         ConfigWindow = new MusicConfigWindow(this);
         WindowSystem.AddWindow(OverlayWindow);
+        WindowSystem.AddWindow(PlaylistWindow);
         WindowSystem.AddWindow(ConfigWindow);
 
         ApplyUiVisibilityHooks();
@@ -118,17 +132,39 @@ public sealed class Plugin : IDalamudPlugin
 
         WindowSystem.RemoveAllWindows();
         OverlayWindow.Dispose();
+        FontManager.Dispose();
 
         refreshPump.Cancel();
-        _ = refreshPump.StopAsync();
+        try
+        {
+            refreshPump.StopAsync().Wait(600);
+        }
+        catch
+        {
+        }
+
         backend.Dispose();
     }
 
     private void DrawUi()
     {
+        FontManager.Tick(Config, ImGui.GetTime());
         var hideForCombat = Config.HideInCombat && Condition[ConditionFlag.InCombat];
         OverlayWindow.SuppressedByGameState = hideForCombat;
+        PlaylistWindow.SuppressedByGameState = hideForCombat;
         WindowSystem.Draw();
+    }
+
+    public void RequestFontRebuild(bool immediate = false)
+    {
+        if (immediate)
+        {
+            FontManager.EnsureBuilt(Config);
+        }
+        else
+        {
+            FontManager.RequestRebuildDebounced(Config, ImGui.GetTime());
+        }
     }
 
     public void OpenConfigUi() => ConfigWindow.IsOpen = true;
@@ -165,11 +201,7 @@ public sealed class Plugin : IDalamudPlugin
         if (!visible)
         {
             OverlayWindow.ClearInteractionState();
-            PlaylistOpen = false;
-            PlaylistLoading = false;
-            PlaylistBusy = false;
-            PlaylistError = string.Empty;
-            Interlocked.Increment(ref playlistLoadVersion);
+            ClosePlaylistPanel();
         }
         else
         {
@@ -211,7 +243,7 @@ public sealed class Plugin : IDalamudPlugin
             Config.PreferredPlayer,
             ThemeOptions.Cover,
             ShowAlbumArt: true,
-            ShowCoverBackdrop: true);
+            ShowCoverBackdrop: Config.ShowCoverBackdrop);
         return RefreshCoreAsync(options, token, Volatile.Read(ref generation));
     }
 
@@ -388,6 +420,18 @@ public sealed class Plugin : IDalamudPlugin
         }
     }
 
+    public void TogglePlaylistPanel()
+    {
+        if (PlaylistOpen)
+        {
+            ClosePlaylistPanel();
+        }
+        else
+        {
+            OpenPlaylistPanel();
+        }
+    }
+
     public void OpenPlaylistPanel()
     {
         if (!Current.HasSession)
@@ -401,13 +445,16 @@ public sealed class Plugin : IDalamudPlugin
         PlaylistError = string.Empty;
         PlaylistLoading = true;
         PlaylistBusy = false;
-        OverlayWindow.RequestSizeApply();
+        var (pos, size) = OverlayWindow.LastWindowRect;
+        PlaylistWindow.OnOpened(pos, size);
+        PlaylistWindow.IsOpen = true;
         var version = Interlocked.Increment(ref playlistLoadVersion);
         _ = LoadPlaylistAsync(version);
     }
 
     public void ClosePlaylistPanel()
     {
+        PlaylistWindow.IsOpen = false;
         if (!PlaylistOpen)
         {
             return;
@@ -418,7 +465,6 @@ public sealed class Plugin : IDalamudPlugin
         PlaylistBusy = false;
         PlaylistError = string.Empty;
         Interlocked.Increment(ref playlistLoadVersion);
-        OverlayWindow.RequestSizeApply();
     }
 
     private async Task LoadPlaylistAsync(int version)
@@ -454,6 +500,7 @@ public sealed class Plugin : IDalamudPlugin
             PlaylistScrollOffset = loaded.CurrentIndex >= 0
                 ? Math.Clamp(loaded.CurrentIndex - 2, 0, Math.Max(0, loaded.Items.Count - 5))
                 : 0;
+            PlaylistWindow.SyncScrollVisual(PlaylistScrollOffset);
         }
         catch (Exception exception)
         {
@@ -486,9 +533,15 @@ public sealed class Plugin : IDalamudPlugin
             if (await backend.PlayPlaylistItemAsync(songId))
             {
                 PlaylistBusy = false;
-                PlaylistOpen = false;
-                Interlocked.Increment(ref playlistLoadVersion);
-                OverlayWindow.RequestSizeApply();
+                if (Playlist is not null)
+                {
+                    var idx = Playlist.Items.FindIndex(item => string.Equals(item.Id, songId, StringComparison.Ordinal));
+                    if (idx >= 0)
+                    {
+                        Playlist.CurrentIndex = idx;
+                    }
+                }
+
                 RequestRefresh();
             }
             else
