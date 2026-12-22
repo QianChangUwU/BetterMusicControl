@@ -109,10 +109,29 @@ internal sealed class MediaSessionController : IDisposable
         }
     }
 
+    private int disposed;
+
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref disposed, 1) != 0)
+        {
+            return;
+        }
+
         CancelPlaylistRebuild();
-        DetachSessionEvents();
+        try
+        {
+            dispatcher.InvokeAsync(() =>
+            {
+                DetachSessionEvents();
+                return Task.CompletedTask;
+            }).Wait(400);
+        }
+        catch
+        {
+            DetachSessionEvents();
+        }
+
         dispatcher.Dispose();
     }
 
@@ -134,6 +153,12 @@ internal sealed class MediaSessionController : IDisposable
 
     private void AttachSessionEvents(GlobalSystemMediaTransportControlsSession? target)
     {
+        if (Volatile.Read(ref disposed) != 0)
+        {
+            DetachSessionEvents();
+            return;
+        }
+
         if (ReferenceEquals(subscribedSession, target))
         {
             return;
@@ -181,7 +206,7 @@ internal sealed class MediaSessionController : IDisposable
     {
         // Event-driven fast sync: coalesce bursty WinRT events within 45ms and
         // push a fresh snapshot immediately instead of waiting for the 500ms poll.
-        if (lastRefreshOptions is null)
+        if (Volatile.Read(ref disposed) != 0 || lastRefreshOptions is null)
         {
             return;
         }
@@ -706,6 +731,7 @@ internal sealed class MediaSessionController : IDisposable
         var sessions = manager.GetSessions().ToArray();
         if (sessions.Length == 0)
         {
+            DetachSessionEvents();
             session = null;
             timelineStartTicks = 0;
             timelineEndTicks = 0;
@@ -763,6 +789,7 @@ internal sealed class MediaSessionController : IDisposable
 
         if (selected is null)
         {
+            DetachSessionEvents();
             session = null;
             timelineStartTicks = 0;
             timelineEndTicks = 0;
@@ -777,11 +804,23 @@ internal sealed class MediaSessionController : IDisposable
         var playback = session.GetPlaybackInfo();
         var controls = playback.Controls;
         var timeline = session.GetTimelineProperties();
+        var isPlaying = playback.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+        var rawTimelinePos = timeline.Position;
+        if (!IsNetEaseSource(sourceId)
+            && isPlaying
+            && timeline.EndTime > timeline.StartTime
+            && timeline.LastUpdatedTime.Year >= 2020)
+        {
+            var elapsedSinceUpdate = DateTimeOffset.UtcNow - timeline.LastUpdatedTime;
+            if (elapsedSinceUpdate > TimeSpan.Zero && elapsedSinceUpdate < TimeSpan.FromHours(6))
+            {
+                rawTimelinePos += elapsedSinceUpdate;
+            }
+        }
 
-        var timelineProjection = MediaTimeline.Project(timeline.StartTime, timeline.EndTime, timeline.Position);
+        var timelineProjection = MediaTimeline.Project(timeline.StartTime, timeline.EndTime, rawTimelinePos);
         var title = properties.Title ?? string.Empty;
         var artist = properties.Artist ?? properties.AlbumArtist ?? string.Empty;
-        var isPlaying = playback.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
         var externalTrackKey = sourceId + "\u001f" + title + "\u001f" + artist;
         if (IsNetEaseSource(sourceId) && externalEvents.Start is { } restart)
         {
@@ -837,7 +876,7 @@ internal sealed class MediaSessionController : IDisposable
         {
             lyrics.Request(title, artist);
         }
-        var effectiveTimeline = ResolveEffectiveTimeline(sourceId, title, artist, isPlaying, timelineProjection);
+        var effectiveTimeline = ResolveEffectiveTimeline(sourceId, title, artist, lyricSongId, isPlaying, timelineProjection);
         timelineStartTicks = timelineProjection.HasSeekableDuration ? timeline.StartTime.Ticks : 0;
         var effectiveDurationTicks = Math.Max(0, effectiveTimeline.Duration.Ticks);
         timelineEndTicks = effectiveDurationTicks > 0
@@ -898,6 +937,11 @@ internal sealed class MediaSessionController : IDisposable
         {
             coverPath = cachedCoverPath;
             accent = options.NeedsAccent ? cachedCoverAccent : default;
+            if (options.NeedsBackdrop && (cachedBlurredPath.Length == 0 || !File.Exists(cachedBlurredPath)))
+            {
+                cachedBlurredPath = artwork.GetBlurredBackdrop(coverPath);
+            }
+
             blurredPath = options.NeedsBackdrop ? cachedBlurredPath : string.Empty;
         }
         else
@@ -965,6 +1009,7 @@ internal sealed class MediaSessionController : IDisposable
         string sourceId,
         string title,
         string artist,
+        string songId,
         bool isPlaying,
         TimelineProjection smtc)
     {
@@ -980,7 +1025,24 @@ internal sealed class MediaSessionController : IDisposable
         {
             timelineTrackKey = key;
             seekHoldUntilTicks = 0;
-            localPosition = smtc.Position > TimeSpan.Zero ? smtc.Position : TimeSpan.Zero;
+            if (smtc.Position > TimeSpan.Zero)
+            {
+                localPosition = smtc.Position;
+            }
+            else if (IsNetEaseSource(sourceId)
+                     && playbackLog.TryEstimateCurrentPosition(songId, isPlaying, out var seededPos, out var seededDur))
+            {
+                localPosition = seededPos;
+                if (duration <= TimeSpan.Zero && seededDur > TimeSpan.Zero)
+                {
+                    duration = seededDur;
+                }
+            }
+            else
+            {
+                localPosition = TimeSpan.Zero;
+            }
+
             localLastUtc = now;
             localWasPlaying = isPlaying;
         }
@@ -1115,13 +1177,22 @@ internal sealed class MediaSessionController : IDisposable
         try
         {
             var preference = PlayerOptions.Normalize(preferredPlayer);
-            if (preference is PlayerOptions.Auto or "netease"
-                && Process.GetProcessesByName("cloudmusic").Length > 0)
+            if (preference is PlayerOptions.Auto or "netease")
             {
-                // NetEase does not register a Windows SMTC session unless its
-                // own "Enable SMTC" switch is on. Without that switch, no
-                // media session exists for any client to read or control.
-                return "检测到网易云音乐正在运行，但 Windows 没有收到它的媒体会话。请在网易云音乐打开：设置 → 常规 → 系统 → 勾选“开启SMTC”，然后切歌一次或重启网易云音乐。";
+                var procs = Process.GetProcessesByName("cloudmusic");
+                var hasNetEase = procs.Length > 0;
+                foreach (var p in procs)
+                {
+                    p.Dispose();
+                }
+
+                if (hasNetEase)
+                {
+                    // NetEase does not register a Windows SMTC session unless its
+                    // own "Enable SMTC" switch is on. Without that switch, no
+                    // media session exists for any client to read or control.
+                    return "检测到网易云音乐正在运行，但 Windows 没有收到它的媒体会话。请在网易云音乐打开：设置 → 常规 → 系统 → 勾选“开启SMTC”，然后切歌一次或重启网易云音乐。";
+                }
             }
         }
         catch
