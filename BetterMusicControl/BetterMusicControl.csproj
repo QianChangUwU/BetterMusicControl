@@ -26,10 +26,17 @@
         <!-- Fall back to global XIVLauncher hooks when CN hooks are not present. -->
         <DalamudLibPath Condition="'$(DalamudLibPath)' != '' and !Exists('$(DalamudLibPath)') and Exists('$(APPDATA)\XIVLauncher\addon\Hooks\dev\')">$(APPDATA)\XIVLauncher\addon\Hooks\dev\</DalamudLibPath>
         <AssemblySearchPaths Condition="'$(DalamudLibPath)' != ''">$(AssemblySearchPaths);$(DalamudLibPath)</AssemblySearchPaths>
-        <!-- DalamudPackager ships WinRT.Runtime.dll and Microsoft.Windows.SDK.NET.dll
-             alongside BetterMusicControl.dll automatically; no duplicate embed needed. -->
+        <!-- WinRT dependencies are downloaded once into the plugin configuration directory. -->
         <EmbedWinRTDependencies Condition="'$(EmbedWinRTDependencies)' == ''">false</EmbedWinRTDependencies>
     </PropertyGroup>
+
+    <Target Name="ExcludeDownloadedWinRTDependencies" AfterTargets="ResolveReferences">
+        <ItemGroup>
+            <ReferenceCopyLocalPaths
+                Remove="@(ReferenceCopyLocalPaths)"
+                Condition="'%(FileName)' == 'WinRT.Runtime' Or '%(FileName)' == 'Microsoft.Windows.SDK.NET'" />
+        </ItemGroup>
+    </Target>
 
     <ItemGroup>
         <Content Include="images\icon.png">
