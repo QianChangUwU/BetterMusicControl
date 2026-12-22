@@ -1,8 +1,8 @@
 using System.Numerics;
 using BetterMusicControl.Core;
 using Dalamud.Bindings.ImGui;
-using Dalamud.Interface.GameFonts;
 using Dalamud.Interface.ManagedFontAtlas;
+using Dalamud.Interface.Textures;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using Dalamud.Interface.Windowing;
@@ -17,38 +17,53 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
     private static readonly Vector4 DarkMuted = new(0.62f, 0.67f, 0.74f, 1f);
     private static readonly Vector4 ModernAccent = new(0.07f, 0.76f, 0.43f, 1f);
 
-    private static readonly string[] PlaylistRowIds =
-    [
-        "##ModernPlaylistRow0",
-        "##ModernPlaylistRow1",
-        "##ModernPlaylistRow2",
-        "##ModernPlaylistRow3",
-        "##ModernPlaylistRow4",
-    ];
-
     private const float ModernCoverSize = 70f;
     private const float ModernCoverArtSize = 48f;
     private const float ModernCoverLeft = 14f;
     private const float ModernCoverTop = 8f;
     private const float ModernTextX = 96f;
+    private const float MiniWindowPadding = 26f;
     private const float ModernCoverSpinSpeed = 0.24f;
     private const float ModernHoverInSeconds = 0.27f;
     private const float ModernHoverOutSeconds = 0.22f;
-    private const float ModernPlaylistAnimSeconds = 0.23f;
+    private const float MiniExpandSeconds = 0.30f;
+    private const float MiniCollapseSeconds = 0.26f;
     private const float ModernBackdropFadeSeconds = 0.40f;
     private const float ModernLyricFadeSeconds = 0.25f;
 
     private readonly Plugin plugin;
     private readonly Dictionary<string, ButtonVisualState> buttonVisuals = new(StringComparer.Ordinal);
-    private readonly IFontHandle primaryFont;
-    private readonly IFontHandle titleFont;
-    private readonly IFontHandle bodyFont;
-    private readonly IFontHandle smallFont;
 
     private bool stylePushed;
     private bool applySize = true;
     private ImGuiWindowFlags lastAppliedFlags;
     private float lastAppliedConstraintScale = -1f;
+    private float lastAppliedUiScale = -1f;
+    private OverlayIdleMode lastAppliedIdleMode = OverlayIdleMode.Lyrics;
+    private int lastAppliedMiniVinylSize = -1;
+    private OverlayThemeStyle lastAppliedTheme = OverlayThemeStyle.Light;
+    private bool lastAppliedMiniShrunk;
+    private MiniExpandDirection lastAppliedMiniDirection = MiniExpandDirection.Auto;
+
+    private Vector2 lastWindowPos;
+    private Vector2 lastWindowSize;
+    private Vector2 lastCardPos;
+    private Vector2 lastCardSize;
+    private float framePadLeft;
+    private float framePadTop;
+    private float framePadRight;
+    private float framePadBottom;
+    private Vector2 miniAnchorCenter;
+    private bool miniAnchorInitialized;
+    private float miniExpandProgress;
+    private float miniExpandEased;
+    private float miniHoverAccumulator;
+    private float miniLeaveAccumulator;
+    private bool miniWantExpanded;
+    private bool miniAnchoredRight;
+    private bool miniHoveredFrame;
+    private float miniFrameDiscSize = ModernCoverSize;
+    private Vector2 miniFrameLocalCenter;
 
     private bool seekDragging;
     private float seekPreviewSeconds;
@@ -57,8 +72,6 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
     private float modernVolumePreview;
     private float modernHoverProgress;
     private bool modernHoverEntering;
-    private float modernPlaylistProgress;
-    private float modernPlaylistScrollVisual;
     private float modernCoverAngle;
     private float modernCoverVelocity;
     private string modernCoverSourceId = string.Empty;
@@ -67,11 +80,15 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
 
     private string cachedModernCoverPath = string.Empty;
     private bool cachedModernCoverExists;
+    private ISharedImmediateTexture? cachedModernCoverTexture;
     private string prevModernCoverPath = string.Empty;
+    private ISharedImmediateTexture? prevModernCoverTexture;
     private float modernCoverCrossfade = 1f;
     private string cachedModernBackdropPath = string.Empty;
     private bool cachedModernBackdropExists;
+    private ISharedImmediateTexture? cachedModernBackdropTexture;
     private string prevModernBackdropPath = string.Empty;
+    private ISharedImmediateTexture? prevModernBackdropTexture;
     private float modernBackdropCrossfade = 1f;
     private Vector4 modernSurfaceTint = new(0.07f, 0.76f, 0.43f, 1f);
 
@@ -107,37 +124,92 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
 
     private float seekHoverAnim;
     private float volumeHoverAnim;
-    private float scrollHoverAnim;
-    private readonly float[] playlistRowHoverAnim = new float[5];
 
     public bool SuppressedByGameState { get; set; }
 
-    private bool IsDark => plugin.Config.ThemeStyle == OverlayThemeStyle.Dark;
-    private Vector4 InkColor => IsDark ? DarkInk : LightInk;
-    private Vector4 MutedColor => IsDark ? DarkMuted : LightMuted;
+    public (Vector2 Pos, Vector2 Size) LastWindowRect =>
+        lastCardSize.X > 1f && lastCardSize.Y > 1f
+            ? (lastCardPos, lastCardSize)
+            : (lastWindowPos, lastWindowSize);
+
+    public (Vector2 Pos, Vector2 Size) LastFullWindowRect => (lastWindowPos, lastWindowSize);
+
+    public bool ContainsScreenPoint(Vector2 pt)
+    {
+        var pos = lastCardSize.X > 1f ? lastCardPos : lastWindowPos;
+        var size = lastCardSize.X > 1f ? lastCardSize : lastWindowSize;
+        return size.X > 1f
+            && size.Y > 1f
+            && pt.X >= pos.X
+            && pt.X <= pos.X + size.X
+            && pt.Y >= pos.Y
+            && pt.Y <= pos.Y + size.Y;
+    }
+
+    private bool IsMiniMode => plugin.Config.IdleMode == OverlayIdleMode.MiniVinyl;
+    private bool IsGeminiAnime => plugin.Config.ThemeStyle == OverlayThemeStyle.GeminiAnime;
+    private bool IsDeepSeekWhale => plugin.Config.ThemeStyle == OverlayThemeStyle.DeepSeekWhale;
+
+    private bool IsCustomTheme => plugin.Config.ThemeStyle is OverlayThemeStyle.Custom
+        or OverlayThemeStyle.TransparentLyric
+        or OverlayThemeStyle.NetEaseRed;
+    private bool IsDark => plugin.Config.ThemeStyle == OverlayThemeStyle.Dark
+        || IsDeepSeekWhale
+        || (IsCustomTheme && IsDarkSurface(plugin.Config.CustomBackgroundColor));
+    private Vector4 AccentColor => IsGeminiAnime
+        ? (plugin.Config.UseCustomAccentInPreset ? plugin.Config.CustomAccentColor : GeminiSkinAssets.RoyalViolet)
+        : (IsDeepSeekWhale
+            ? (plugin.Config.UseCustomAccentInPreset ? plugin.Config.CustomAccentColor : DeepSeekSkinAssets.GlacierAqua)
+            : ((IsCustomTheme || plugin.Config.UseCustomAccentInPreset)
+                ? plugin.Config.CustomAccentColor
+                : ModernAccent));
+    private Vector4 InkColor => IsGeminiAnime
+        ? GeminiSkinAssets.DeepIndigo
+        : (IsDeepSeekWhale
+            ? DeepSeekSkinAssets.FoamWhite
+            : (IsCustomTheme
+                ? plugin.Config.CustomPrimaryTextColor
+                : (IsDark ? DarkInk : LightInk)));
+    private Vector4 MutedColor => IsGeminiAnime
+        ? GeminiSkinAssets.DustyViolet
+        : (IsDeepSeekWhale
+            ? DeepSeekSkinAssets.IceMist
+            : (IsCustomTheme
+                ? plugin.Config.CustomSecondaryTextColor
+                : (IsDark ? DarkMuted : LightMuted)));
+
+    private IFontHandle? PrimaryFont => plugin.FontManager.PrimaryFont;
+    private IFontHandle? TitleFont => plugin.FontManager.TitleFont;
+    private IFontHandle? BodyFont => plugin.FontManager.BodyFont;
+    private IFontHandle? SmallFont => plugin.FontManager.SmallFont;
+
+    private static bool IsDarkSurface(Vector4 color) =>
+        (color.X * 0.2126f + color.Y * 0.7152f + color.Z * 0.0722f) < 0.52f;
 
     public MusicOverlayWindow(Plugin plugin)
         : base("更好的音乐控制界面###BetterMusicControlOverlay", GetBaseFlags())
     {
         this.plugin = plugin;
         RespectCloseHotkey = false;
-
-        var atlas = plugin.PluginInterface.UiBuilder.FontAtlas;
-        primaryFont = atlas.NewGameFontHandle(new GameFontStyle(GameFontFamily.Axis, 22.5f));
-        titleFont = atlas.NewGameFontHandle(new GameFontStyle(GameFontFamily.Axis, 19.2f));
-        bodyFont = atlas.NewGameFontHandle(new GameFontStyle(GameFontFamily.Axis, 14.4f));
-        smallFont = atlas.NewGameFontHandle(new GameFontStyle(GameFontFamily.Axis, 12.8f));
     }
 
     public void Dispose()
     {
-        primaryFont.Dispose();
-        titleFont.Dispose();
-        bodyFont.Dispose();
-        smallFont.Dispose();
     }
 
     public void RequestSizeApply() => applySize = true;
+
+    public void OnIdleModeChanged()
+    {
+        miniHoverAccumulator = 0f;
+        miniLeaveAccumulator = 0f;
+        miniWantExpanded = IsMiniMode && plugin.Config.OverlayLocked;
+        miniExpandProgress = (!IsMiniMode || miniWantExpanded) ? 1f : 0f;
+        miniExpandEased = miniExpandProgress;
+        modernHoverProgress = miniExpandProgress;
+        miniAnchorInitialized = false;
+        applySize = true;
+    }
 
     public void ClearInteractionState()
     {
@@ -148,13 +220,27 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         modernVolumePreview = 0f;
         modernHoverProgress = 0f;
         modernHoverEntering = false;
-        modernPlaylistProgress = 0f;
-        modernPlaylistScrollVisual = 0f;
+        miniExpandProgress = 0f;
+        miniExpandEased = 0f;
+        miniHoverAccumulator = 0f;
+        miniLeaveAccumulator = 0f;
+        miniWantExpanded = IsMiniMode && plugin.Config.OverlayLocked;
+        miniExpandProgress = (!IsMiniMode || miniWantExpanded) ? 1f : 0f;
+        miniExpandEased = miniExpandProgress;
+        modernHoverProgress = miniExpandProgress;
+        // Preserve miniAnchorCenter when hiding & reopening in Mini mode so a right-anchored
+        // vinyl does not jump leftward to the expanded top-left corner on reopen.
+        if (!IsMiniMode)
+        {
+            miniAnchorInitialized = false;
+        }
         modernCoverVelocity = 0f;
         modernCoverCrossfade = 1f;
         prevModernCoverPath = string.Empty;
+        prevModernCoverTexture = null;
         modernBackdropCrossfade = 1f;
         prevModernBackdropPath = string.Empty;
+        prevModernBackdropTexture = null;
         lyricTransitionProgress = 1f;
         previousLyricText = string.Empty;
         vinylTogglePulse = 0f;
@@ -168,28 +254,48 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         lastKnownLockedInit = false;
         seekHoverAnim = 0f;
         volumeHoverAnim = 0f;
-        scrollHoverAnim = 0f;
-        Array.Clear(playlistRowHoverAnim);
     }
 
     public void ApplyOptions()
     {
         var flags = GetBaseFlags();
+        var miniShrunk = IsMiniMode && miniExpandProgress < 0.995f;
         if (plugin.Config.OverlayLocked)
         {
             flags |= ImGuiWindowFlags.NoResize | ImGuiWindowFlags.NoMove;
         }
+        else if (miniShrunk)
+        {
+            flags |= ImGuiWindowFlags.NoResize;
+        }
 
         var constraintScale = MathF.Max(ImGuiHelpers.GlobalScale, 0.01f);
-        if (flags == lastAppliedFlags && MathF.Abs(constraintScale - lastAppliedConstraintScale) < 0.0001f)
+        var uiScale = plugin.Config.UiScale;
+        var idleMode = plugin.Config.IdleMode;
+        var miniVinylSize = plugin.Config.MiniVinylSize;
+        var theme = plugin.Config.ThemeStyle;
+        if (flags == lastAppliedFlags
+            && MathF.Abs(constraintScale - lastAppliedConstraintScale) < 0.0001f
+            && MathF.Abs(uiScale - lastAppliedUiScale) < 0.0001f
+            && idleMode == lastAppliedIdleMode
+            && miniVinylSize == lastAppliedMiniVinylSize
+            && theme == lastAppliedTheme
+            && miniShrunk == lastAppliedMiniShrunk)
         {
             return;
         }
 
         lastAppliedFlags = flags;
         lastAppliedConstraintScale = constraintScale;
+        lastAppliedUiScale = uiScale;
+        lastAppliedIdleMode = idleMode;
+        lastAppliedMiniVinylSize = miniVinylSize;
+        lastAppliedTheme = theme;
+        lastAppliedMiniShrunk = miniShrunk;
         Flags = flags;
-        var (minimum, maximum) = GetSizeBounds();
+        // Only relax SizeConstraints to mini vinyl dimensions while collapsed/animating;
+        // when fully expanded, enforce strict card bounds so user cannot shrink panel to 74x74.
+        var (minimum, maximum) = GetSizeBounds(uiScale, allowMini: miniShrunk, miniVinylSize, theme);
         SizeConstraints = new WindowSizeConstraints
         {
             MinimumSize = minimum / constraintScale,
@@ -201,12 +307,15 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
 
     public override void PreDraw()
     {
+        PrepareWindowLayoutBeforeBegin();
         ApplyOptions();
+        var accent = AccentColor;
+        var gripAlpha = (IsMiniMode && miniExpandProgress < 0.98f) ? 0f : 1f;
         ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, Vector2.Zero);
-        ImGui.PushStyleVar(ImGuiStyleVar.WindowRounding, 22f);
-        ImGui.PushStyleColor(ImGuiCol.ResizeGrip, new Vector4(ModernAccent.X, ModernAccent.Y, ModernAccent.Z, 0.55f));
-        ImGui.PushStyleColor(ImGuiCol.ResizeGripHovered, new Vector4(ModernAccent.X, ModernAccent.Y, ModernAccent.Z, 0.85f));
-        ImGui.PushStyleColor(ImGuiCol.ResizeGripActive, new Vector4(ModernAccent.X, ModernAccent.Y, ModernAccent.Z, 1f));
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowRounding, plugin.Config.CornerRadius * plugin.Config.UiScale);
+        ImGui.PushStyleColor(ImGuiCol.ResizeGrip, new Vector4(accent.X, accent.Y, accent.Z, 0.55f * gripAlpha));
+        ImGui.PushStyleColor(ImGuiCol.ResizeGripHovered, new Vector4(accent.X, accent.Y, accent.Z, 0.85f * gripAlpha));
+        ImGui.PushStyleColor(ImGuiCol.ResizeGripActive, new Vector4(accent.X, accent.Y, accent.Z, 1f * gripAlpha));
         stylePushed = true;
     }
 
@@ -222,7 +331,18 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
 
     public override void Draw()
     {
-        ApplyWindowSize();
+        lastWindowPos = ImGui.GetWindowPos();
+        lastWindowSize = ImGui.GetWindowSize();
+        if (IsMiniMode && !miniAnchorInitialized && lastWindowSize.X > 1f && lastWindowSize.Y > 1f)
+        {
+            var scale = plugin.Config.UiScale;
+            miniAnchoredRight = ComputeMiniAnchoredRight(lastWindowPos.X + lastWindowSize.X * 0.5f);
+            var localCenter = ComputeMiniLocalCenter(miniExpandEased, lastWindowSize.X, lastWindowSize.Y, scale, miniAnchoredRight);
+            miniAnchorCenter = lastWindowPos + localCenter;
+            miniAnchorInitialized = true;
+            lastAppliedMiniDirection = plugin.Config.MiniExpandDirection;
+        }
+
         DrawOverlay();
         PersistWindowSize();
     }
@@ -234,47 +354,340 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         | ImGuiWindowFlags.NoBackground
         | ImGuiWindowFlags.NoDocking;
 
-    private static (Vector2 Minimum, Vector2 Maximum) GetSizeBounds() =>
-        (new Vector2(400f, 110f), new Vector2(900f, 220f));
-
-    private void ApplyWindowSize()
+    private static (float Left, float Top, float Right, float Bottom) GetExpandedOverflow(float scale, OverlayThemeStyle theme, bool mirrored)
     {
-        var (minimum, maximum) = GetSizeBounds();
-        var baseHeight = Math.Clamp(plugin.Config.WindowHeight, (int)minimum.Y, (int)maximum.Y);
-        var expandT = EaseOutCubic(modernPlaylistProgress);
-        var logicalHeight = baseHeight + (maximum.Y - baseHeight) * expandT;
-        var animatingPlaylist = modernPlaylistProgress > 0.001f && modernPlaylistProgress < 0.999f;
-        var size = new Vector2(
-            Math.Clamp(plugin.Config.WindowWidth, (int)minimum.X, (int)maximum.X),
-            logicalHeight);
-        if (applySize || plugin.PlaylistOpen || animatingPlaylist)
+        if (theme == OverlayThemeStyle.GeminiAnime)
         {
-            ImGui.SetWindowSize(size, ImGuiCond.Always);
+            var chibiSide = 70f * scale;
+            var vinylSide = 14f * scale;
+            return mirrored
+                ? (chibiSide, 34f * scale, vinylSide, 14f * scale)
+                : (vinylSide, 34f * scale, chibiSide, 14f * scale);
+        }
+
+        if (theme == OverlayThemeStyle.DeepSeekWhale)
+        {
+            // Ocean Aquarium rooftop layout: sleek symmetric sides + rooftop lounge space above card
+            return (14f * scale, 76f * scale, 14f * scale, 12f * scale);
+        }
+
+        return (0f, 0f, 0f, 0f);
+    }
+
+    private static (float Side, float Top, float Bottom) GetMiniCollapsedOverflow(float scale, OverlayThemeStyle theme, int miniVinylSize)
+    {
+        var miniDisc = Math.Clamp(miniVinylSize, 48, 240) * scale;
+        var haloBoost = MathF.Sqrt(MathF.Max(1f, miniDisc / MathF.Max(1f, ModernCoverSize * scale)));
+
+        if (theme == OverlayThemeStyle.GeminiAnime)
+        {
+            var peekW = Math.Clamp(miniDisc * 0.78f, 48f * scale, 128f * scale);
+            var peekH = peekW * (248f / 256f);
+            var haloPad = MathF.Ceiling(18f * scale * haloBoost);
+            var top = MathF.Max(haloPad, peekH - miniDisc * 0.06f + 12f * scale);
+            return (haloPad, top, haloPad);
+        }
+
+        if (theme == OverlayThemeStyle.DeepSeekWhale)
+        {
+            var chibiH = Math.Clamp(miniDisc * 0.90f, 68f * scale, 148f * scale);
+            var chibiW = chibiH * (241f / 360f);
+            var haloPad = MathF.Ceiling(20f * scale * haloBoost);
+            var top = MathF.Max(haloPad + 6f * scale, chibiH * 0.78f + 12f * scale);
+            var side = MathF.Max(haloPad, chibiW * 0.5f + miniDisc * 0.14f - miniDisc * 0.5f + 16f * scale);
+            return (side, top, haloPad);
+        }
+
+        var half = MathF.Ceiling(MiniWindowPadding * 0.5f * scale * haloBoost);
+        return (half, half, half);
+    }
+
+    private static (Vector2 Minimum, Vector2 Maximum) GetSizeBounds(
+        float uiScale = 1f,
+        bool allowMini = false,
+        int miniVinylSize = 70,
+        OverlayThemeStyle theme = OverlayThemeStyle.Light)
+    {
+        var expPad = GetExpandedOverflow(uiScale, theme, mirrored: false);
+        var expExtra = new Vector2(expPad.Left + expPad.Right, expPad.Top + expPad.Bottom);
+        var fullMinW = 400f * uiScale + expExtra.X;
+        var fullMinH = 110f * uiScale + expExtra.Y;
+        var fullMaxW = 900f * uiScale + expExtra.X;
+        var fullMaxH = 220f * uiScale + expExtra.Y;
+        if (!allowMini)
+        {
+            return (new Vector2(fullMinW, fullMinH), new Vector2(fullMaxW, fullMaxH));
+        }
+
+        var miniDisc = Math.Clamp(miniVinylSize, 48, 240) * uiScale;
+        var miniPad = GetMiniCollapsedOverflow(uiScale, theme, miniVinylSize);
+        var miniWinW = miniDisc + miniPad.Side * 2f;
+        var miniWinH = miniDisc + miniPad.Top + miniPad.Bottom;
+        return (
+            new Vector2(MathF.Min(fullMinW, miniWinW), MathF.Min(fullMinH, miniWinH)),
+            new Vector2(MathF.Max(fullMaxW, miniWinW), MathF.Max(fullMaxH, miniWinH)));
+    }
+
+    private Vector2 ComputeMiniLocalCenter(float expandT, float targetW, float targetH, float uiScale, bool anchoredRight)
+    {
+        var theme = plugin.Config.ThemeStyle;
+        var miniDisc = plugin.Config.MiniVinylSize * uiScale;
+        var miniPad = GetMiniCollapsedOverflow(uiScale, theme, plugin.Config.MiniVinylSize);
+        var miniCenterX = miniPad.Side + miniDisc * 0.5f;
+        var miniCenterY = miniPad.Top + miniDisc * 0.5f;
+
+        var expPad = GetExpandedOverflow(uiScale, theme, anchoredRight);
+        var expCardH = MathF.Max(110f * uiScale, targetH - expPad.Top - expPad.Bottom);
+        var expandedDisc = ModernCoverSize * uiScale;
+        var expandedEdgeOffset = (anchoredRight ? expPad.Right : expPad.Left) + ModernCoverLeft * uiScale + expandedDisc * 0.5f;
+        var verticalShift = MathF.Max(0f, expCardH - 110f * uiScale) * 0.48f;
+        var expandedCenterY = expPad.Top + ModernCoverTop * uiScale + verticalShift + expandedDisc * 0.5f;
+
+        var offsetFromAnchorEdge = miniCenterX + (expandedEdgeOffset - miniCenterX) * expandT;
+        var localX = anchoredRight ? (targetW - offsetFromAnchorEdge) : offsetFromAnchorEdge;
+        var localY = miniCenterY + (expandedCenterY - miniCenterY) * expandT;
+        return new Vector2(localX, localY);
+    }
+
+    private bool ComputeMiniAnchoredRight(float anchorCenterX) => plugin.Config.MiniExpandDirection switch
+    {
+        MiniExpandDirection.Left => true,
+        MiniExpandDirection.Right => false,
+        _ => anchorCenterX > ImGui.GetMainViewport().WorkPos.X + ImGui.GetMainViewport().WorkSize.X * 0.5f,
+    };
+
+    private void PrepareWindowLayoutBeforeBegin()
+    {
+        var uiScale = plugin.Config.UiScale;
+        var theme = plugin.Config.ThemeStyle;
+        var fullCardWidth = Math.Clamp(plugin.Config.WindowWidth * uiScale, 400f * uiScale, 900f * uiScale);
+        var fullCardHeight = Math.Clamp(plugin.Config.WindowHeight * uiScale, 110f * uiScale, 220f * uiScale);
+        var deltaTime = Math.Clamp(ImGui.GetIO().DeltaTime, 0f, 0.05f);
+
+        if (!IsMiniMode)
+        {
+            miniAnchoredRight = false;
+            miniExpandProgress = 1f;
+            miniExpandEased = 1f;
+            miniFrameDiscSize = ModernCoverSize * uiScale;
+            miniAnchorInitialized = false;
+
+            var pad = GetExpandedOverflow(uiScale, theme, mirrored: false);
+            framePadLeft = pad.Left;
+            framePadTop = pad.Top;
+            framePadRight = pad.Right;
+            framePadBottom = pad.Bottom;
+
+            if (pendingWindowDrag != Vector2.Zero && lastWindowSize.X > 1f)
+            {
+                lastWindowPos += pendingWindowDrag;
+                ImGui.SetNextWindowPos(lastWindowPos, ImGuiCond.Always);
+                pendingWindowDrag = Vector2.Zero;
+            }
+
+            var size = new Vector2(fullCardWidth + pad.Left + pad.Right, fullCardHeight + pad.Top + pad.Bottom);
+            if (applySize)
+            {
+                ImGui.SetNextWindowSize(size, ImGuiCond.Always);
+                applySize = false;
+            }
+            else
+            {
+                ImGui.SetNextWindowSize(size, ImGuiCond.FirstUseEver);
+            }
+
+            return;
+        }
+
+        // Mini Vinyl Mode: compute hover, eased progress, disc size, window size,
+        // and center-locked window position BEFORE ImGui.Begin() so there is zero 1-frame jitter.
+        var miniDiscSize = plugin.Config.MiniVinylSize * uiScale;
+        var expandedDiscSize = ModernCoverSize * uiScale;
+        var miniPad = GetMiniCollapsedOverflow(uiScale, theme, plugin.Config.MiniVinylSize);
+        var miniWinW = miniDiscSize + miniPad.Side * 2f;
+        var miniWinH = miniDiscSize + miniPad.Top + miniPad.Bottom;
+
+        if (!miniAnchorInitialized)
+        {
+            var startExpanded = plugin.Config.OverlayLocked;
+            var expPadInit = GetExpandedOverflow(uiScale, theme, miniAnchoredRight);
+            var fullWinWInit = fullCardWidth + expPadInit.Left + expPadInit.Right;
+            var fullWinHInit = fullCardHeight + expPadInit.Top + expPadInit.Bottom;
+            miniWantExpanded = startExpanded;
+            miniExpandProgress = startExpanded ? 1f : 0f;
+            miniExpandEased = miniExpandProgress;
+            miniFrameDiscSize = startExpanded ? expandedDiscSize : miniDiscSize;
+            miniFrameLocalCenter = startExpanded
+                ? ComputeMiniLocalCenter(1f, fullWinWInit, fullWinHInit, uiScale, miniAnchoredRight)
+                : new Vector2(miniPad.Side + miniDiscSize * 0.5f, miniPad.Top + miniDiscSize * 0.5f);
+            miniHoveredFrame = startExpanded;
+            framePadLeft = startExpanded ? expPadInit.Left : miniPad.Side;
+            framePadTop = startExpanded ? expPadInit.Top : miniPad.Top;
+            framePadRight = startExpanded ? expPadInit.Right : miniPad.Side;
+            framePadBottom = startExpanded ? expPadInit.Bottom : miniPad.Bottom;
+            ImGui.SetNextWindowSize(startExpanded ? new Vector2(fullWinWInit, fullWinHInit) : new Vector2(miniWinW, miniWinH), ImGuiCond.Always);
             applySize = false;
+            return;
+        }
+
+        var draggedThisFrame = false;
+        if (pendingWindowDrag != Vector2.Zero)
+        {
+            miniAnchorCenter += pendingWindowDrag;
+            pendingWindowDrag = Vector2.Zero;
+            draggedThisFrame = true;
+        }
+
+        var mouse = ImGui.GetIO().MousePos;
+        var stayMargin = 12f * uiScale;
+        var stayPos = lastCardSize.X > 1f ? lastCardPos : lastWindowPos;
+        var staySize = lastCardSize.X > 1f ? lastCardSize : lastWindowSize;
+        var insideCurrentRectWithMargin = staySize.X > 1f
+            && mouse.X >= stayPos.X - stayMargin && mouse.X <= stayPos.X + staySize.X + stayMargin
+            && mouse.Y >= stayPos.Y - stayMargin && mouse.Y <= stayPos.Y + staySize.Y + stayMargin;
+        var insideFullWindowWithMargin = lastWindowSize.X > 1f
+            && mouse.X >= lastWindowPos.X - stayMargin && mouse.X <= lastWindowPos.X + lastWindowSize.X + stayMargin
+            && mouse.Y >= lastWindowPos.Y - stayMargin && mouse.Y <= lastWindowPos.Y + lastWindowSize.Y + stayMargin;
+        var overVinylEnter = Vector2.Distance(mouse, miniAnchorCenter) <= miniDiscSize * 0.5f + 2f * uiScale;
+        var insideMiniCircleWithMargin = Vector2.Distance(mouse, miniAnchorCenter) <= miniDiscSize * 0.5f + stayMargin;
+        var resizingOrInteracting = ImGui.IsMouseDown(ImGuiMouseButton.Left) && ImGui.IsAnyItemActive();
+        var insideStayZone = insideCurrentRectWithMargin
+            || insideFullWindowWithMargin
+            || insideMiniCircleWithMargin
+            || seekDragging
+            || modernVolumeDragging
+            || resizingOrInteracting;
+
+        if (plugin.Config.OverlayLocked)
+        {
+            // Locking in Mini mode pins the full control panel open even when mouse leaves.
+            miniWantExpanded = true;
+            miniHoverAccumulator = 0f;
+            miniLeaveAccumulator = 0f;
+        }
+        else if (!miniWantExpanded)
+        {
+            miniLeaveAccumulator = 0f;
+            if (overVinylEnter && !ImGui.IsMouseDown(ImGuiMouseButton.Left))
+            {
+                miniHoverAccumulator += deltaTime;
+                if (miniHoverAccumulator * 1000f >= plugin.Config.MiniHoverDelayMs)
+                {
+                    miniWantExpanded = true;
+                    miniHoverAccumulator = 0f;
+                }
+            }
+            else
+            {
+                miniHoverAccumulator = 0f;
+            }
         }
         else
         {
-            ImGui.SetWindowSize(size, ImGuiCond.FirstUseEver);
+            miniHoverAccumulator = 0f;
+            if (insideStayZone)
+            {
+                miniLeaveAccumulator = 0f;
+            }
+            else
+            {
+                // Schmitt-trigger grace delay prevents border ping-pong oscillation.
+                miniLeaveAccumulator += deltaTime;
+                if (miniLeaveAccumulator >= 0.18f)
+                {
+                    miniWantExpanded = false;
+                    miniLeaveAccumulator = 0f;
+                }
+            }
+        }
+
+        var wantExpanded = miniWantExpanded;
+        if (wantExpanded && miniExpandProgress < 1f)
+        {
+            modernHoverEntering = true;
+        }
+        else if (!wantExpanded && miniExpandProgress > 0f)
+        {
+            modernHoverEntering = false;
+        }
+
+        var prevProgress = miniExpandProgress;
+        var step = deltaTime / (wantExpanded ? MiniExpandSeconds : MiniCollapseSeconds);
+        miniExpandProgress = Math.Clamp(miniExpandProgress + (wantExpanded ? 1f : -1f) * step, 0f, 1f);
+        miniExpandEased = EaseInOutCubic(miniExpandProgress);
+        modernHoverProgress = miniExpandProgress;
+        miniHoveredFrame = wantExpanded || (miniExpandProgress > 0.2f && insideStayZone);
+
+        var directionChanged = plugin.Config.MiniExpandDirection != lastAppliedMiniDirection;
+        if (miniExpandProgress <= 0.005f || directionChanged)
+        {
+            miniAnchoredRight = ComputeMiniAnchoredRight(miniAnchorCenter.X);
+            lastAppliedMiniDirection = plugin.Config.MiniExpandDirection;
+            if (directionChanged)
+            {
+                applySize = true;
+            }
+        }
+
+        var expPad = GetExpandedOverflow(uiScale, theme, miniAnchoredRight);
+        var fullWinW = fullCardWidth + expPad.Left + expPad.Right;
+        var fullWinH = fullCardHeight + expPad.Top + expPad.Bottom;
+        framePadLeft = miniPad.Side + (expPad.Left - miniPad.Side) * miniExpandEased;
+        framePadTop = miniPad.Top + (expPad.Top - miniPad.Top) * miniExpandEased;
+        framePadRight = miniPad.Side + (expPad.Right - miniPad.Side) * miniExpandEased;
+        framePadBottom = miniPad.Bottom + (expPad.Bottom - miniPad.Bottom) * miniExpandEased;
+
+        var targetW = MathF.Round(miniWinW + (fullWinW - miniWinW) * miniExpandEased);
+        var targetH = MathF.Round(miniWinH + (fullWinH - miniWinH) * miniExpandEased);
+        var localCenter = ComputeMiniLocalCenter(miniExpandEased, targetW, targetH, uiScale, miniAnchoredRight);
+
+        miniFrameDiscSize = miniDiscSize + (expandedDiscSize - miniDiscSize) * miniExpandEased;
+        miniFrameLocalCenter = localCenter;
+
+        var animating = miniExpandProgress > 0.001f && miniExpandProgress < 0.999f;
+        var progressChanged = MathF.Abs(miniExpandProgress - prevProgress) > 0.0001f;
+        var targetPos = new Vector2(
+            MathF.Round(miniAnchorCenter.X - localCenter.X),
+            MathF.Round(miniAnchorCenter.Y - localCenter.Y));
+
+        if (applySize || animating || progressChanged || draggedThisFrame || miniExpandProgress <= 0.001f)
+        {
+            ImGui.SetNextWindowSize(new Vector2(targetW, targetH), ImGuiCond.Always);
+            ImGui.SetNextWindowPos(targetPos, ImGuiCond.Always);
+            applySize = false;
         }
     }
 
     private void PersistWindowSize()
     {
-        if (pendingWindowDrag != Vector2.Zero)
+        if (IsMiniMode && miniAnchorInitialized && miniExpandProgress >= 0.995f && pendingWindowDrag == Vector2.Zero)
         {
-            ImGui.SetWindowPos(ImGui.GetWindowPos() + pendingWindowDrag, ImGuiCond.Always);
-            pendingWindowDrag = Vector2.Zero;
+            // Keep center anchor synced if user moved/resized the fully expanded window via ImGui chrome.
+            var curScale = plugin.Config.UiScale;
+            var curPos = ImGui.GetWindowPos();
+            var curSize = ImGui.GetWindowSize();
+            var localCenter = ComputeMiniLocalCenter(1f, curSize.X, curSize.Y, curScale, miniAnchoredRight);
+            miniAnchorCenter = curPos + localCenter;
         }
 
-        if (applySize || plugin.PlaylistOpen || modernPlaylistProgress > 0.001f || plugin.Config.OverlayLocked || !ImGui.IsMouseReleased(ImGuiMouseButton.Left))
+        if (applySize
+            || plugin.Config.OverlayLocked
+            || (IsMiniMode && miniExpandProgress < 0.995f)
+            || !ImGui.IsMouseReleased(ImGuiMouseButton.Left))
         {
             return;
         }
 
-        var (minimum, maximum) = GetSizeBounds();
-        var logical = ImGui.GetWindowSize();
-        var width = Math.Clamp((int)MathF.Round(logical.X), (int)minimum.X, (int)maximum.X);
-        var height = Math.Clamp((int)MathF.Round(logical.Y), (int)minimum.Y, (int)maximum.Y);
+        var uiScale = MathF.Max(plugin.Config.UiScale, 0.01f);
+        var expPad = GetExpandedOverflow(uiScale, plugin.Config.ThemeStyle, IsMiniMode && miniAnchoredRight);
+        var logical = (ImGui.GetWindowSize() - new Vector2(expPad.Left + expPad.Right, expPad.Top + expPad.Bottom)) / uiScale;
+        var width = Math.Clamp((int)MathF.Round(logical.X), 400, 900);
+        var height = Math.Clamp((int)MathF.Round(logical.Y), 110, 220);
+        if (MathF.Abs(logical.X - width) > 2f || MathF.Abs(logical.Y - height) > 2f)
+        {
+            applySize = true;
+        }
+
         if (Math.Abs(plugin.Config.WindowWidth - width) < 2 && Math.Abs(plugin.Config.WindowHeight - height) < 2)
         {
             return;
@@ -283,6 +696,14 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         plugin.Config.WindowWidth = width;
         plugin.Config.WindowHeight = height;
         plugin.SaveConfig();
+    }
+
+    private static float EaseInOutCubic(float t)
+    {
+        var c = Math.Clamp(t, 0f, 1f);
+        return c < 0.5f
+            ? 4f * c * c * c
+            : 1f - MathF.Pow(-2f * c + 2f, 3f) * 0.5f;
     }
 
     private static float EaseOutCubic(float t)
@@ -325,45 +746,66 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
     private void DrawOverlay()
     {
         var state = plugin.Current;
-        ImGui.SetWindowFontScale(1f / MathF.Max(ImGui.GetIO().FontGlobalScale, 0.01f));
+        ImGui.SetWindowFontScale(1f);
         if (plugin.PlaylistOpen && !state.HasSession)
         {
             plugin.ClosePlaylistPanel();
         }
 
-        var cardPos = ImGui.GetCursorScreenPos();
-        var cardSize = ImGui.GetContentRegionAvail();
+        var winPos = ImGui.GetCursorScreenPos();
+        var winSize = ImGui.GetContentRegionAvail();
+        var cardPos = winPos + new Vector2(framePadLeft, framePadTop);
+        var cardSize = winSize - new Vector2(framePadLeft + framePadRight, framePadTop + framePadBottom);
         if (cardSize.X < 40f || cardSize.Y < 40f)
         {
             return;
         }
 
-        const float scale = 1f;
+        lastCardPos = cardPos;
+        lastCardSize = cardSize;
+
+        var scale = plugin.Config.UiScale;
         var mouse = ImGui.GetIO().MousePos;
         var cardEnd = cardPos + cardSize;
-        var hovered = mouse.X >= cardPos.X && mouse.X <= cardEnd.X
+        var rawHovered = mouse.X >= cardPos.X && mouse.X <= cardEnd.X
             && mouse.Y >= cardPos.Y && mouse.Y <= cardEnd.Y;
         if (seekDragging || modernVolumeDragging)
         {
-            hovered = true;
+            rawHovered = true;
         }
 
         var deltaTime = Math.Clamp(ImGui.GetIO().DeltaTime, 0f, 0.05f);
-        if (hovered && modernHoverProgress < 1f)
-        {
-            modernHoverEntering = true;
-        }
-        else if (!hovered && modernHoverProgress > 0f)
-        {
-            modernHoverEntering = false;
-        }
+        var isMini = IsMiniMode;
+        bool hovered;
+        float hoverSmooth;
 
-        var hoverStep = deltaTime / (hovered ? ModernHoverInSeconds : ModernHoverOutSeconds);
-        modernHoverProgress = Math.Clamp(
-            modernHoverProgress + (hovered ? 1f : -1f) * hoverStep,
-            0f,
-            1f);
-        var hoverSmooth = SmoothStep(modernHoverProgress);
+        if (isMini)
+        {
+            hovered = miniHoveredFrame;
+            hoverSmooth = miniExpandEased;
+        }
+        else
+        {
+            hovered = rawHovered;
+            miniExpandProgress = 1f;
+            miniExpandEased = 1f;
+            miniHoverAccumulator = 0f;
+            if (hovered && modernHoverProgress < 1f)
+            {
+                modernHoverEntering = true;
+            }
+            else if (!hovered && modernHoverProgress > 0f)
+            {
+                modernHoverEntering = false;
+            }
+
+            var hoverStep = deltaTime / (hovered ? ModernHoverInSeconds : ModernHoverOutSeconds);
+            modernHoverProgress = Math.Clamp(
+                modernHoverProgress + (hovered ? 1f : -1f) * hoverStep,
+                0f,
+                1f);
+            hoverSmooth = SmoothStep(modernHoverProgress);
+        }
 
         var isPlayingNow = state.HasSession && state.IsPlaying;
         if (!lastKnownPlayingInit)
@@ -416,56 +858,85 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             lockPopAnim = Math.Clamp(lockPopAnim + deltaTime / 0.22f, 0f, 1f);
         }
 
-        modernPlaylistProgress = Math.Clamp(
-            modernPlaylistProgress + (plugin.PlaylistOpen ? 1f : -1f) * deltaTime / ModernPlaylistAnimSeconds,
-            0f,
-            1f);
-
-        DrawSurface(cardPos, cardSize, state, scale, deltaTime, hoverSmooth);
-
-        if (plugin.PlaylistOpen || modernPlaylistProgress > 0.01f)
-        {
-            var playlistEased = EaseOutCubic(modernPlaylistProgress);
-            var draw = ImGui.GetWindowDrawList();
-            if (playlistEased < 0.999f)
-            {
-                var pStart = draw.VtxBuffer.Size;
-                DrawPlaylist(cardPos, cardSize, scale, plugin.PlaylistOpen && hovered, deltaTime, playlistEased);
-                ApplyLayerAlpha(draw, pStart, playlistEased);
-            }
-            else
-            {
-                DrawPlaylist(cardPos, cardSize, scale, hovered, deltaTime, 1f);
-            }
-
-            return;
-        }
-
-        DrawCover(cardPos, cardSize, state, scale, deltaTime, hoverSmooth);
-
         var drawList = ImGui.GetWindowDrawList();
-
-        var idleFade = 1f - SubProgress(modernHoverProgress, 0.0f, 0.72f);
-        if (idleFade > 0.002f)
+        var surfaceAlpha = isMini ? SmoothStep(SubProgress(miniExpandProgress, 0.05f, 0.85f)) : 1f;
+        if (surfaceAlpha > 0.01f)
         {
-            var idleMorph = EaseOutCubic(SubProgress(modernHoverProgress, 0.0f, 0.78f));
-            var idleAlpha = MathF.Pow(SmoothStep(idleFade), 1.15f);
-            var idleStart = drawList.VtxBuffer.Size;
-            DrawIdle(cardPos, cardSize, state, scale, deltaTime, idleMorph);
-            ApplyLayerAlpha(drawList, idleStart, idleAlpha);
+            var surfaceStart = drawList.VtxBuffer.Size;
+            DrawSurface(cardPos, cardSize, state, scale, deltaTime, hoverSmooth);
+            if (surfaceAlpha < 0.999f)
+            {
+                ApplyLayerAlpha(drawList, surfaceStart, surfaceAlpha);
+            }
         }
 
-        if (modernHoverProgress > 0.002f)
+        var coverRect = DrawCover(cardPos, cardSize, state, scale, deltaTime, hoverSmooth, isMini);
+
+        if (!isMini)
         {
+            var idleFade = 1f - SubProgress(modernHoverProgress, 0.0f, 0.72f);
+            if (idleFade > 0.002f)
+            {
+                var idleMorph = EaseOutCubic(SubProgress(modernHoverProgress, 0.0f, 0.78f));
+                var idleAlpha = MathF.Pow(SmoothStep(idleFade), 1.15f);
+                var idleStart = drawList.VtxBuffer.Size;
+                DrawIdle(cardPos, cardSize, state, scale, deltaTime, idleMorph);
+                ApplyLayerAlpha(drawList, idleStart, idleAlpha);
+            }
+        }
+
+        if (modernHoverProgress > (isMini ? 0.22f : 0.002f))
+        {
+            var controlsReveal = isMini ? SmoothStep(SubProgress(modernHoverProgress, 0.22f, 1.0f)) : modernHoverProgress;
+            drawList.PushClipRect(cardPos, cardEnd, true);
             DrawControls(
                 cardPos,
                 cardSize,
                 state,
                 scale,
-                interactive: hovered || seekDragging || modernVolumeDragging,
+                interactive: (hovered || seekDragging || modernVolumeDragging) && (!isMini || miniExpandProgress > 0.65f),
                 deltaTime,
-                modernHoverProgress,
-                modernHoverEntering);
+                controlsReveal,
+                modernHoverEntering,
+                mirrored: isMini && miniAnchoredRight,
+                smoothNoOvershoot: isMini,
+                coverHitPos: coverRect.Pos,
+                coverHitSize: coverRect.Size);
+            drawList.PopClipRect();
+        }
+        else if (isMini)
+        {
+            // Allow dragging the collapsed mini vinyl disc freely when unlocked.
+            DrawDragRegion(coverRect.Pos, coverRect.Size, "MiniVinylDrag");
+        }
+
+        if (IsGeminiAnime)
+        {
+            DrawGeminiBreakoutOrnaments(
+                drawList,
+                cardPos,
+                cardSize,
+                coverRect.Pos + coverRect.Size * 0.5f,
+                coverRect.Size.X,
+                scale,
+                surfaceAlpha,
+                isMini,
+                mirrored: isMini && miniAnchoredRight,
+                playing: isPlayingNow);
+        }
+        else if (IsDeepSeekWhale)
+        {
+            DrawDeepSeekBreakoutOrnaments(
+                drawList,
+                cardPos,
+                cardSize,
+                coverRect.Pos + coverRect.Size * 0.5f,
+                coverRect.Size.X,
+                scale,
+                surfaceAlpha,
+                isMini,
+                mirrored: isMini && miniAnchoredRight,
+                playing: isPlayingNow);
         }
 
         if (!string.IsNullOrWhiteSpace(state.Error)
@@ -473,6 +944,181 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             && ImGui.IsMouseHoveringRect(cardPos, cardEnd))
         {
             ImGui.SetTooltip(state.Error);
+        }
+    }
+
+    private void DrawGeminiBreakoutOrnaments(
+        ImDrawListPtr draw,
+        Vector2 cardPos,
+        Vector2 cardSize,
+        Vector2 vinylCenter,
+        float vinylDiameter,
+        float scale,
+        float surfaceAlpha,
+        bool isMini,
+        bool mirrored,
+        bool playing)
+    {
+        var time = (float)ImGui.GetTime();
+
+        // 1. Sleek Y2K "✦ GEMINI" pill badge straddling the top border of the expanded card
+        if (surfaceAlpha > 0.02f)
+        {
+            var badgeX = mirrored
+                ? cardPos.X + cardSize.X - 114f * scale
+                : cardPos.X + 114f * scale;
+            GeminiSkinAssets.DrawTopBadgePill(
+                draw,
+                new Vector2(badgeX, cardPos.Y),
+                scale,
+                surfaceAlpha,
+                time,
+                playing,
+                "GEMINI");
+        }
+
+        // 2. Full-body Q-version Gemini chibi breaking out of the outer edge (opposite the vinyl)
+        var chibiReveal = isMini ? SmoothStep(SubProgress(miniExpandProgress, 0.35f, 1.0f)) : 1f;
+        if (chibiReveal > 0.01f)
+        {
+            var popScale = isMini ? (0.86f + 0.14f * EaseOutCubic(chibiReveal)) : 1f;
+            var chibiH = Math.Clamp(cardSize.Y + 24f * scale, 134f * scale, 178f * scale) * popScale;
+            var bobY = -MathF.Abs(MathF.Sin(time * 3.0f)) * 2.8f * scale * eqActivityAnim;
+            var sway = MathF.Sin(time * 1.5f) * 0.022f * eqActivityAnim;
+            var slideOffset = isMini ? (1f - EaseOutCubic(chibiReveal)) * 12f * scale : 0f;
+
+            var chibiX = mirrored
+                ? cardPos.X - 8f * scale - slideOffset
+                : cardPos.X + cardSize.X + 8f * scale + slideOffset;
+            var chibiY = cardPos.Y + cardSize.Y - chibiH * 0.47f + 4f * scale + bobY;
+
+            plugin.SkinAssets.TryDrawChibiFull(
+                draw,
+                new Vector2(chibiX, chibiY),
+                chibiH,
+                chibiReveal,
+                flipHorizontal: mirrored,
+                tiltRadians: mirrored ? -sway : sway);
+
+            // Subtle twinkling floating starlight accents near her hair/ears
+            var twinkleA = 0.65f + 0.35f * MathF.Sin(time * 3.4f);
+            var starDir = mirrored ? -1f : 1f;
+            GeminiSkinAssets.DrawFourPointStar(
+                draw,
+                new Vector2(chibiX + starDir * 36f * scale, cardPos.Y - 6f * scale + bobY * 0.6f),
+                (5.2f + twinkleA * 1.6f) * scale,
+                ImGui.GetColorU32(new Vector4(1f, 0.99f, 1f, 0.96f * chibiReveal)),
+                ImGui.GetColorU32(new Vector4(GeminiSkinAssets.StarGold.X, GeminiSkinAssets.StarGold.Y, GeminiSkinAssets.StarGold.Z, 0.95f * chibiReveal)),
+                1.0f * scale);
+            GeminiSkinAssets.DrawFourPointStar(
+                draw,
+                new Vector2(chibiX + starDir * 44f * scale, cardPos.Y + 12f * scale - bobY * 0.4f),
+                (3.4f + (1f - twinkleA) * 1.2f) * scale,
+                ImGui.GetColorU32(new Vector4(GeminiSkinAssets.LilacPink.X, GeminiSkinAssets.LilacPink.Y, GeminiSkinAssets.LilacPink.Z, 0.92f * chibiReveal)),
+                null,
+                0f);
+        }
+
+        // 3. Mini Mode collapsed peeking chibi perched adorably right on top of the spinning vinyl
+        if (isMini)
+        {
+            var peekAlpha = 1f - SmoothStep(SubProgress(miniExpandProgress, 0.0f, 0.42f));
+            if (peekAlpha > 0.01f)
+            {
+                var peekScale = 0.88f + 0.12f * peekAlpha;
+                var peekW = Math.Clamp(vinylDiameter * 0.78f, 48f * scale, 128f * scale) * peekScale;
+                var bob = -MathF.Abs(MathF.Sin(time * 2.8f)) * 1.8f * scale * eqActivityAnim;
+                var sway = MathF.Sin(time * 1.4f) * 0.025f * eqActivityAnim;
+                var peekBottom = new Vector2(
+                    vinylCenter.X,
+                    vinylCenter.Y - vinylDiameter * 0.42f + 2f * scale + bob);
+                plugin.SkinAssets.TryDrawChibiPeek(draw, peekBottom, peekW, peekAlpha, flipHorizontal: false, tiltRadians: sway);
+            }
+        }
+    }
+
+    private void DrawDeepSeekBreakoutOrnaments(
+        ImDrawListPtr draw,
+        Vector2 cardPos,
+        Vector2 cardSize,
+        Vector2 vinylCenter,
+        float vinylDiameter,
+        float scale,
+        float surfaceAlpha,
+        bool isMini,
+        bool mirrored,
+        bool playing)
+    {
+        var time = (float)ImGui.GetTime();
+
+        // 1. Sleek frosted ocean-glass "DEEPSEEK" pill badge straddling the top roof opposite the lounging Whale-chan
+        if (surfaceAlpha > 0.02f)
+        {
+            var badgeX = mirrored
+                ? cardPos.X + cardSize.X - 114f * scale
+                : cardPos.X + 114f * scale;
+            DeepSeekSkinAssets.DrawOceanBadgePill(
+                draw,
+                new Vector2(badgeX, cardPos.Y),
+                scale,
+                surfaceAlpha,
+                time,
+                playing,
+                "DEEPSEEK");
+        }
+
+        // 2. Rooftop cozy lounging Whale-chan + DeepSeek baby whale resting right on top of the aquarium roof
+        var loungeReveal = isMini ? SmoothStep(SubProgress(miniExpandProgress, 0.35f, 1.0f)) : 1f;
+        if (loungeReveal > 0.01f)
+        {
+            var popScale = isMini ? (0.86f + 0.14f * EaseOutCubic(loungeReveal)) : 1f;
+            var loungeW = Math.Clamp(cardSize.X * 0.22f, 90f * scale, 102f * scale) * popScale;
+            var bobY = -MathF.Abs(MathF.Sin(time * 2.3f)) * 1.8f * scale * eqActivityAnim;
+            var slideY = isMini ? (1f - EaseOutCubic(loungeReveal)) * 10f * scale : 0f;
+
+            var loungeX = mirrored
+                ? cardPos.X + 76f * scale
+                : cardPos.X + cardSize.X - 78f * scale;
+            var loungeBottom = new Vector2(loungeX, cardPos.Y + 7f * scale + bobY + slideY);
+
+            plugin.DeepSeekAssets.TryDrawLoungingChibi(
+                draw,
+                loungeBottom,
+                loungeW,
+                loungeReveal,
+                flipHorizontal: mirrored);
+
+            // 2 delicate floating glossy ocean bubbles drifting softly beside her
+            var sideDir = mirrored ? -1f : 1f;
+            var bCycle1 = (time * 0.35f) % 1f;
+            var bCycle2 = (time * 0.28f + 0.52f) % 1f;
+            DeepSeekSkinAssets.DrawOceanBubble(
+                draw,
+                new Vector2(loungeX + sideDir * 52f * scale, cardPos.Y - 12f * scale - bCycle1 * 28f * scale),
+                4.0f * scale,
+                MathF.Sin(bCycle1 * MathF.PI) * 0.90f * loungeReveal);
+            DeepSeekSkinAssets.DrawOceanBubble(
+                draw,
+                new Vector2(loungeX + sideDir * 60f * scale, cardPos.Y - 4f * scale - bCycle2 * 22f * scale),
+                2.6f * scale,
+                MathF.Sin(bCycle2 * MathF.PI) * 0.85f * loungeReveal);
+        }
+
+        // 3. Mini Mode collapsed sitting Whale-chan cradling baby whale riding on the upper curve of the spinning ocean vinyl orb
+        if (isMini)
+        {
+            var sitAlpha = 1f - SmoothStep(SubProgress(miniExpandProgress, 0.0f, 0.42f));
+            if (sitAlpha > 0.01f)
+            {
+                var sitScale = 0.88f + 0.12f * sitAlpha;
+                var sitH = Math.Clamp(vinylDiameter * 0.90f, 68f * scale, 148f * scale) * sitScale;
+                var bob = -MathF.Abs(MathF.Sin(time * 2.4f)) * 2.2f * scale * eqActivityAnim;
+                var sway = MathF.Sin(time * 1.25f) * 0.024f * eqActivityAnim;
+                var sitCenter = new Vector2(
+                    vinylCenter.X + vinylDiameter * 0.12f,
+                    vinylCenter.Y - vinylDiameter * 0.44f - sitH * 0.24f + bob);
+                plugin.DeepSeekAssets.TryDrawSittingChibi(draw, sitCenter, sitH, sitAlpha, flipHorizontal: false, tiltRadians: sway);
+            }
         }
     }
 
@@ -539,16 +1185,16 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         }
     }
 
-    private void DrawBackdrop(ImDrawListPtr draw, string path, Vector2 min, Vector2 max, float alpha, float radius)
+    private void DrawBackdrop(ImDrawListPtr draw, ISharedImmediateTexture? textureHandle, Vector2 min, Vector2 max, float alpha, float radius)
     {
-        if (alpha <= 0.001f || string.IsNullOrEmpty(path) || max.X <= min.X || max.Y <= min.Y)
+        if (alpha <= 0.001f || textureHandle is null || max.X <= min.X || max.Y <= min.Y)
         {
             return;
         }
 
         try
         {
-            var texture = plugin.TextureProvider.GetFromFile(path).GetWrapOrDefault();
+            var texture = textureHandle.GetWrapOrDefault();
             if (texture != null)
             {
                 draw.AddImageRounded(
@@ -563,30 +1209,32 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         }
         catch
         {
-            if (string.Equals(path, cachedModernBackdropPath, StringComparison.Ordinal))
-            {
-                cachedModernBackdropExists = false;
-            }
         }
     }
 
     private void DrawSurface(Vector2 pos, Vector2 size, MediaSnapshot state, float scale, float deltaTime, float hoverEased)
     {
-        var radius = 22f * scale;
+        var config = plugin.Config;
+        var radius = config.CornerRadius * scale;
         var draw = ImGui.GetWindowDrawList();
         var end = pos + size;
+        var accent = AccentColor;
 
-        var nextBackdrop = state.BlurredCoverPath ?? string.Empty;
+        var nextBackdrop = config.ShowCoverBackdrop ? (state.BlurredCoverPath ?? string.Empty) : string.Empty;
         if (!string.Equals(nextBackdrop, cachedModernBackdropPath, StringComparison.Ordinal))
         {
-            if (cachedModernBackdropExists && cachedModernBackdropPath.Length > 0)
+            if (cachedModernBackdropExists && cachedModernBackdropTexture is not null)
             {
                 prevModernBackdropPath = cachedModernBackdropPath;
+                prevModernBackdropTexture = cachedModernBackdropTexture;
                 modernBackdropCrossfade = 0f;
             }
 
             cachedModernBackdropPath = nextBackdrop;
             cachedModernBackdropExists = nextBackdrop.Length > 0 && File.Exists(nextBackdrop);
+            cachedModernBackdropTexture = cachedModernBackdropExists
+                ? plugin.TextureProvider.GetFromFile(nextBackdrop)
+                : null;
         }
 
         if (modernBackdropCrossfade < 1f)
@@ -598,84 +1246,166 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             if (modernBackdropCrossfade >= 1f)
             {
                 prevModernBackdropPath = string.Empty;
+                prevModernBackdropTexture = null;
             }
         }
 
         var targetTint = state.HasSession && state.CoverAccent.W > 0.05f
             ? state.CoverAccent
-            : ModernAccent;
+            : accent;
         modernSurfaceTint = Vector4.Lerp(modernSurfaceTint, targetTint, 1f - MathF.Exp(-deltaTime * 4.5f));
 
         var backdropEased = SmoothStep(modernBackdropCrossfade);
-        var hasBackdrop = cachedModernBackdropExists || prevModernBackdropPath.Length > 0;
-        var backdropStrength = IsDark ? 0.42f : 0.56f;
-        if (prevModernBackdropPath.Length > 0 && backdropEased < 0.999f)
+        var hasBackdrop = config.ShowCoverBackdrop && (cachedModernBackdropExists || prevModernBackdropTexture is not null);
+        var backdropStrength = config.ShowCoverBackdrop
+            ? config.CoverBackdropOpacity * Math.Clamp(config.BackgroundOpacity + 0.15f, 0f, 1f)
+            : 0f;
+        if (backdropStrength > 0.005f)
         {
-            DrawBackdrop(draw, prevModernBackdropPath, pos, end, backdropStrength * (1f - backdropEased), radius);
+            if (prevModernBackdropTexture is not null && backdropEased < 0.999f)
+            {
+                DrawBackdrop(draw, prevModernBackdropTexture, pos, end, backdropStrength * (1f - backdropEased), radius);
+            }
+
+            if (cachedModernBackdropTexture is not null)
+            {
+                DrawBackdrop(draw, cachedModernBackdropTexture, pos, end, backdropStrength * backdropEased, radius);
+            }
         }
 
-        if (cachedModernBackdropExists)
+        var bgOpacity = config.BackgroundOpacity;
+        var borderOpacity = config.BorderOpacity;
+
+        if (IsGeminiAnime)
         {
-            DrawBackdrop(draw, cachedModernBackdropPath, pos, end, backdropStrength * backdropEased, radius);
-        }
-
-        if (IsDark)
-        {
-            var r = Math.Clamp(0.085f + modernSurfaceTint.X * 0.055f, 0f, 1f);
-            var g = Math.Clamp(0.095f + modernSurfaceTint.Y * 0.055f, 0f, 1f);
-            var b = Math.Clamp(0.125f + modernSurfaceTint.Z * 0.065f, 0f, 1f);
-            var a = hasBackdrop ? (0.83f - hoverEased * 0.03f) : 0.92f;
-            draw.AddRectFilled(pos, end, ImGui.GetColorU32(new Vector4(r, g, b, a)), radius);
-
-            var sheenInset = radius * (0.80f - hoverEased * 0.22f);
-            draw.AddLine(
-                new Vector2(pos.X + sheenInset, pos.Y + 1.2f * scale),
-                new Vector2(end.X - sheenInset, pos.Y + 1.2f * scale),
-                ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 0.16f + hoverEased * 0.12f)),
-                (1.1f + hoverEased * 0.25f) * scale);
-
-            draw.AddRect(
-                pos + new Vector2(0.5f * scale),
-                end - new Vector2(0.5f * scale),
-                ImGui.GetColorU32(new Vector4(0.88f, 0.93f, 1f, 0.12f + hoverEased * 0.09f)),
+            GeminiSkinAssets.DrawStarlightCardSurface(
+                draw,
+                pos,
+                size,
                 radius,
-                ImDrawFlags.None,
-                1.1f * scale);
+                bgOpacity,
+                borderOpacity,
+                scale,
+                hoverEased,
+                (float)ImGui.GetTime(),
+                isPlaylist: false);
+            return;
         }
-        else
+
+        if (IsDeepSeekWhale)
         {
-            var baseR = Math.Clamp(0.968f + (modernSurfaceTint.X - 0.5f) * 0.024f, 0f, 1f);
-            var baseG = Math.Clamp(0.974f + (modernSurfaceTint.Y - 0.5f) * 0.024f, 0f, 1f);
-            var baseB = Math.Clamp(0.985f + (modernSurfaceTint.Z - 0.5f) * 0.024f, 0f, 1f);
-            var baseAlpha = hasBackdrop ? (0.86f - hoverEased * 0.03f) : 0.965f;
-            draw.AddRectFilled(pos, end, ImGui.GetColorU32(new Vector4(baseR, baseG, baseB, baseAlpha)), radius);
-
-            var sheenInset = radius * (0.80f - hoverEased * 0.22f);
-            draw.AddLine(
-                new Vector2(pos.X + sheenInset, pos.Y + 1.25f * scale),
-                new Vector2(end.X - sheenInset, pos.Y + 1.25f * scale),
-                ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 0.72f + hoverEased * 0.20f)),
-                (1.2f + hoverEased * 0.3f) * scale);
-
-            var borderR = 0.16f + (modernSurfaceTint.X - 0.16f) * hoverEased * 0.25f;
-            var borderG = 0.20f + (modernSurfaceTint.Y - 0.20f) * hoverEased * 0.25f;
-            var borderB = 0.27f + (modernSurfaceTint.Z - 0.27f) * hoverEased * 0.25f;
-            draw.AddRect(
-                pos + new Vector2(0.5f * scale),
-                end - new Vector2(0.5f * scale),
-                ImGui.GetColorU32(new Vector4(borderR, borderG, borderB, 0.11f + hoverEased * 0.07f)),
+            DeepSeekSkinAssets.DrawOceanAquariumCard(
+                draw,
+                pos,
+                size,
                 radius,
-                ImDrawFlags.None,
-                1.1f * scale);
+                bgOpacity,
+                borderOpacity,
+                scale,
+                hoverEased,
+                (float)ImGui.GetTime(),
+                eqActivityAnim,
+                isPlaylist: false);
+            return;
+        }
+
+        var darkSurface = IsDark;
+
+        if (bgOpacity > 0.004f)
+        {
+            float r, g, b;
+            if (IsCustomTheme)
+            {
+                var custom = config.CustomBackgroundColor;
+                var tintMix = config.ShowCoverBackdrop ? 0.05f : 0f;
+                r = Math.Clamp(custom.X * (1f - tintMix) + modernSurfaceTint.X * tintMix, 0f, 1f);
+                g = Math.Clamp(custom.Y * (1f - tintMix) + modernSurfaceTint.Y * tintMix, 0f, 1f);
+                b = Math.Clamp(custom.Z * (1f - tintMix) + modernSurfaceTint.Z * tintMix, 0f, 1f);
+            }
+            else if (darkSurface)
+            {
+                r = Math.Clamp(0.085f + modernSurfaceTint.X * 0.055f, 0f, 1f);
+                g = Math.Clamp(0.095f + modernSurfaceTint.Y * 0.055f, 0f, 1f);
+                b = Math.Clamp(0.125f + modernSurfaceTint.Z * 0.065f, 0f, 1f);
+            }
+            else
+            {
+                r = Math.Clamp(0.968f + (modernSurfaceTint.X - 0.5f) * 0.024f, 0f, 1f);
+                g = Math.Clamp(0.974f + (modernSurfaceTint.Y - 0.5f) * 0.024f, 0f, 1f);
+                b = Math.Clamp(0.985f + (modernSurfaceTint.Z - 0.5f) * 0.024f, 0f, 1f);
+            }
+
+            var hoverDrop = hasBackdrop ? hoverEased * 0.03f : 0f;
+            var fillAlpha = Math.Clamp(bgOpacity - hoverDrop, 0f, 1f);
+            draw.AddRectFilled(pos, end, ImGui.GetColorU32(new Vector4(r, g, b, fillAlpha)), radius);
+        }
+
+        if (borderOpacity > 0.004f)
+        {
+            var sheenInset = radius * (0.80f - hoverEased * 0.22f);
+            if (darkSurface)
+            {
+                draw.AddLine(
+                    new Vector2(pos.X + sheenInset, pos.Y + 1.2f * scale),
+                    new Vector2(end.X - sheenInset, pos.Y + 1.2f * scale),
+                    ImGui.GetColorU32(new Vector4(1f, 1f, 1f, (0.16f + hoverEased * 0.12f) * borderOpacity)),
+                    (1.1f + hoverEased * 0.25f) * scale);
+
+                draw.AddRect(
+                    pos + new Vector2(0.5f * scale),
+                    end - new Vector2(0.5f * scale),
+                    ImGui.GetColorU32(new Vector4(0.88f, 0.93f, 1f, (0.12f + hoverEased * 0.09f) * borderOpacity)),
+                    radius,
+                    ImDrawFlags.None,
+                    1.1f * scale);
+            }
+            else
+            {
+                draw.AddLine(
+                    new Vector2(pos.X + sheenInset, pos.Y + 1.25f * scale),
+                    new Vector2(end.X - sheenInset, pos.Y + 1.25f * scale),
+                    ImGui.GetColorU32(new Vector4(1f, 1f, 1f, (0.72f + hoverEased * 0.20f) * borderOpacity)),
+                    (1.2f + hoverEased * 0.3f) * scale);
+
+                var borderR = 0.16f + (modernSurfaceTint.X - 0.16f) * hoverEased * 0.25f;
+                var borderG = 0.20f + (modernSurfaceTint.Y - 0.20f) * hoverEased * 0.25f;
+                var borderB = 0.27f + (modernSurfaceTint.Z - 0.27f) * hoverEased * 0.25f;
+                draw.AddRect(
+                    pos + new Vector2(0.5f * scale),
+                    end - new Vector2(0.5f * scale),
+                    ImGui.GetColorU32(new Vector4(borderR, borderG, borderB, (0.11f + hoverEased * 0.07f) * borderOpacity)),
+                    radius,
+                    ImDrawFlags.None,
+                    1.1f * scale);
+            }
         }
     }
 
-    private void DrawCover(Vector2 cardPos, Vector2 cardSize, MediaSnapshot state, float scale, float deltaTime, float hoverEased)
+    private (Vector2 Pos, Vector2 Size) DrawCover(
+        Vector2 cardPos,
+        Vector2 cardSize,
+        MediaSnapshot state,
+        float scale,
+        float deltaTime,
+        float hoverEased,
+        bool isMini)
     {
-        var verticalShift = MathF.Max(0f, cardSize.Y - 110f * scale) * 0.48f;
-        var position = cardPos + new Vector2(ModernCoverLeft * scale, ModernCoverTop * scale + verticalShift);
-        var baseOuterSize = ModernCoverSize * scale;
-        var center = position + new Vector2(baseOuterSize * 0.5f);
+        var baseOuterSize = isMini ? miniFrameDiscSize : ModernCoverSize * scale;
+        var discRatio = baseOuterSize / MathF.Max(1f, ModernCoverSize * scale);
+        Vector2 center;
+        if (isMini)
+        {
+            center = miniAnchorInitialized
+                ? new Vector2(MathF.Round(miniAnchorCenter.X), MathF.Round(miniAnchorCenter.Y))
+                : lastWindowPos + miniFrameLocalCenter;
+        }
+        else
+        {
+            var verticalShift = MathF.Max(0f, cardSize.Y - 110f * scale) * 0.48f;
+            center = cardPos + new Vector2(ModernCoverLeft * scale + baseOuterSize * 0.5f, ModernCoverTop * scale + verticalShift + baseOuterSize * 0.5f);
+        }
+
+        var position = center - new Vector2(baseOuterSize * 0.5f);
         var draw = ImGui.GetWindowDrawList();
 
         var src = state.SourceAppUserModelId ?? string.Empty;
@@ -710,15 +1440,19 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         var nextCover = state.CoverPath ?? string.Empty;
         if (!string.Equals(nextCover, cachedModernCoverPath, StringComparison.Ordinal))
         {
-            if (cachedModernCoverExists && cachedModernCoverPath.Length > 0)
+            if (cachedModernCoverExists && cachedModernCoverTexture is not null)
             {
                 prevModernCoverPath = cachedModernCoverPath;
+                prevModernCoverTexture = cachedModernCoverTexture;
                 modernCoverCrossfade = 0f;
                 vinylTrackWave = 1f;
             }
 
             cachedModernCoverPath = nextCover;
             cachedModernCoverExists = nextCover.Length > 0 && File.Exists(nextCover);
+            cachedModernCoverTexture = cachedModernCoverExists
+                ? plugin.TextureProvider.GetFromFile(nextCover)
+                : null;
         }
 
         if (modernCoverCrossfade < 1f)
@@ -727,61 +1461,94 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             if (modernCoverCrossfade >= 1f)
             {
                 prevModernCoverPath = string.Empty;
+                prevModernCoverTexture = null;
             }
         }
 
         var coverEased = EaseOutCubic(modernCoverCrossfade);
         var toggleKick = MathF.Sin(vinylTogglePulse * MathF.PI) * 0.032f;
-        var discScale = 1f + hoverEased * 0.038f + toggleKick;
+        var discScale = isMini ? (1f + toggleKick) : (1f + hoverEased * 0.038f + toggleKick);
         var outerRadius = baseOuterSize * 0.5f * discScale;
-        var artRadius = ModernCoverArtSize * scale * 0.5f * discScale;
+        var artRadius = baseOuterSize * (ModernCoverArtSize / ModernCoverSize) * 0.5f * discScale;
+        var detailScale = scale * discRatio;
 
+        var outerSegs = Math.Clamp((int)MathF.Ceiling(outerRadius * 2.5f), 96, 240);
+        var innerSegs = Math.Clamp((int)MathF.Ceiling(artRadius * 2.5f), 72, 180);
+        var sheenSegs = Math.Clamp((int)MathF.Ceiling(outerRadius * 0.65f), 20, 56);
+        var strokeBoost = MathF.Sqrt(MathF.Max(0.5f, discRatio));
+
+        if (IsGeminiAnime)
+        {
+            GeminiSkinAssets.DrawStarlightVinylHalo(
+                draw,
+                center,
+                outerRadius,
+                scale,
+                strokeBoost,
+                (float)ImGui.GetTime(),
+                eqActivityAnim,
+                isMini ? (1f - miniExpandEased * 0.5f) : hoverEased * 0.45f);
+        }
+        else if (IsDeepSeekWhale)
+        {
+            DeepSeekSkinAssets.DrawOceanVinylHalo(
+                draw,
+                center,
+                outerRadius,
+                scale,
+                strokeBoost,
+                (float)ImGui.GetTime(),
+                eqActivityAnim,
+                isMini ? (1f - miniExpandEased * 0.5f) : hoverEased * 0.45f);
+        }
+
+        var accent = AccentColor;
         if (eqActivityAnim > 0.01f)
         {
             var breath = 0.5f + 0.5f * MathF.Sin((float)ImGui.GetTime() * 2.4f);
-            var auraRadius = outerRadius + (2.4f + breath * 2.2f) * scale;
+            var auraRadius = outerRadius + (2.4f + breath * 2.2f) * scale * strokeBoost;
             var auraAlpha = (IsDark ? 0.11f : 0.06f + breath * 0.065f) * eqActivityAnim;
             draw.AddCircleFilled(
                 center,
                 auraRadius,
-                ImGui.GetColorU32(new Vector4(ModernAccent.X, ModernAccent.Y, ModernAccent.Z, auraAlpha)),
-                72);
+                ImGui.GetColorU32(new Vector4(accent.X, accent.Y, accent.Z, auraAlpha)),
+                outerSegs);
         }
 
         var waveSignal = MathF.Max(vinylTogglePulse, vinylTrackWave);
         if (waveSignal > 0.01f)
         {
             var waveProgress = 1f - waveSignal;
-            var waveRadius = outerRadius + (1f + EaseOutCubic(waveProgress) * 9.5f) * scale;
+            var waveRadius = outerRadius + (1f + EaseOutCubic(waveProgress) * 9.5f) * scale * strokeBoost;
             draw.AddCircle(
                 center,
                 waveRadius,
-                ImGui.GetColorU32(new Vector4(ModernAccent.X, ModernAccent.Y, ModernAccent.Z, waveSignal * 0.34f)),
-                72,
-                1.5f * scale);
+                ImGui.GetColorU32(new Vector4(accent.X, accent.Y, accent.Z, waveSignal * 0.34f)),
+                outerSegs,
+                1.5f * scale * strokeBoost);
         }
 
-        var shadowOffset = (2.4f + hoverEased * 1.4f) * scale;
+        var shadowOffset = (2.4f + hoverEased * 1.4f) * scale * strokeBoost;
         var shadowAlpha = IsDark ? (0.28f + hoverEased * 0.10f) : (0.10f + hoverEased * 0.05f);
         draw.AddCircleFilled(
             center + new Vector2(0f, shadowOffset),
-            outerRadius + (1.4f + hoverEased * 0.8f) * scale,
+            outerRadius + (1.4f + hoverEased * 0.8f) * scale * strokeBoost,
             ImGui.GetColorU32(new Vector4(0.02f, 0.04f, 0.08f, shadowAlpha)),
-            72);
+            outerSegs);
 
         var cos = MathF.Cos(modernCoverAngle);
         var sin = MathF.Sin(modernCoverAngle);
 
-        bool DrawRotatedCover(string path, float radiusScale, float alpha)
+        bool DrawRotatedCover(ISharedImmediateTexture? textureHandle, float radiusScale, float alpha)
         {
-            if (string.IsNullOrEmpty(path) || alpha <= 0.005f)
+            if (textureHandle is null || alpha <= 0.005f)
             {
                 return false;
             }
 
             try
             {
-                var texture = plugin.TextureProvider.GetFromFile(path).GetWrapOrDefault();
+                var texture = textureHandle.GetWrapOrDefault();
                 if (texture != null)
                 {
                     var r = artRadius * radiusScale;
@@ -803,59 +1570,74 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             }
             catch
             {
-                if (string.Equals(path, cachedModernCoverPath, StringComparison.Ordinal))
-                {
-                    cachedModernCoverExists = false;
-                }
             }
 
             return false;
         }
 
         var drewImage = false;
-        if (prevModernCoverPath.Length > 0 && coverEased < 0.999f)
+        if (prevModernCoverTexture is not null && coverEased < 0.999f)
         {
-            drewImage |= DrawRotatedCover(prevModernCoverPath, 1f + 0.06f * coverEased, 1f - coverEased);
+            drewImage |= DrawRotatedCover(prevModernCoverTexture, 1f + 0.06f * coverEased, 1f - coverEased);
         }
 
-        if (cachedModernCoverExists)
+        if (cachedModernCoverTexture is not null)
         {
             var scaleIn = 0.88f + 0.12f * EaseOutBack(modernCoverCrossfade, 1.1f);
-            drewImage |= DrawRotatedCover(cachedModernCoverPath, scaleIn, coverEased);
+            drewImage |= DrawRotatedCover(cachedModernCoverTexture, scaleIn, coverEased);
         }
 
         if (!drewImage)
         {
-            draw.AddCircleFilled(center, artRadius, ImGui.GetColorU32(new Vector4(0.14f, 0.17f, 0.22f, 1f)), 64);
+            draw.AddCircleFilled(center, artRadius, ImGui.GetColorU32(new Vector4(0.14f, 0.17f, 0.22f, 1f)), innerSegs);
         }
 
         var ringThickness = outerRadius - artRadius;
-        draw.AddCircle(center, (outerRadius + artRadius) * 0.5f, ImGui.GetColorU32(new Vector4(0.055f, 0.062f, 0.076f, 1f)), 96, ringThickness);
+        var vinylBaseColor = IsGeminiAnime
+            ? GeminiSkinAssets.NavyVinyl
+            : (IsDeepSeekWhale ? DeepSeekSkinAssets.AbyssVinyl : new Vector4(0.055f, 0.062f, 0.076f, 1f));
+        draw.AddCircle(center, (outerRadius + artRadius) * 0.5f, ImGui.GetColorU32(vinylBaseColor), outerSegs, ringThickness);
 
-        draw.AddCircle(center, artRadius + ringThickness * 0.28f, ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 0.055f)), 84, 0.8f);
-        draw.AddCircle(center, artRadius + ringThickness * 0.56f, ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 0.045f)), 84, 0.8f);
-        draw.AddCircle(center, artRadius + ringThickness * 0.80f, ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 0.032f)), 84, 0.8f);
+        var grooveStroke = Math.Clamp(0.85f * scale * strokeBoost, 0.8f, 1.5f);
+        draw.AddCircle(center, artRadius + ringThickness * 0.20f, ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 0.048f)), outerSegs, grooveStroke);
+        draw.AddCircle(center, artRadius + ringThickness * 0.38f, ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 0.055f)), outerSegs, grooveStroke);
+        draw.AddCircle(center, artRadius + ringThickness * 0.56f, ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 0.045f)), outerSegs, grooveStroke);
+        draw.AddCircle(center, artRadius + ringThickness * 0.74f, ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 0.036f)), outerSegs, grooveStroke);
+        if (discRatio > 1.30f)
+        {
+            draw.AddCircle(center, artRadius + ringThickness * 0.88f, ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 0.028f)), outerSegs, grooveStroke);
+        }
 
         var sheenRadius = artRadius + ringThickness * 0.50f;
         var sheenShift = MathF.Sin(modernCoverAngle * 2f) * 0.14f + hoverEased * 0.22f;
         var sheenColor = ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 0.085f + hoverEased * 0.04f));
         draw.PathClear();
-        draw.PathArcTo(center, sheenRadius, -2.55f + sheenShift, -1.82f + sheenShift, 18);
+        draw.PathArcTo(center, sheenRadius, -2.55f + sheenShift, -1.82f + sheenShift, sheenSegs);
         draw.PathStroke(sheenColor, ImDrawFlags.None, ringThickness * 0.52f);
         draw.PathClear();
-        draw.PathArcTo(center, sheenRadius, 0.60f + sheenShift, 1.33f + sheenShift, 18);
+        draw.PathArcTo(center, sheenRadius, 0.60f + sheenShift, 1.33f + sheenShift, sheenSegs);
         draw.PathStroke(sheenColor, ImDrawFlags.None, ringThickness * 0.52f);
 
-        draw.AddCircle(center, outerRadius - 0.6f * scale, ImGui.GetColorU32(new Vector4(0.36f, 0.41f, 0.50f, (IsDark ? 0.58f : 0.48f) + hoverEased * 0.14f)), 96, 1.1f);
-        draw.AddCircle(center, artRadius + 0.35f * scale, ImGui.GetColorU32(new Vector4(0f, 0f, 0f, 0.68f)), 84, 1.3f);
+        var rimColor = IsGeminiAnime
+            ? new Vector4(0.76f, 0.70f, 1.00f, 0.85f + hoverEased * 0.12f)
+            : (IsDeepSeekWhale
+                ? new Vector4(0.45f, 0.88f, 1.00f, 0.84f + hoverEased * 0.14f)
+                : new Vector4(0.36f, 0.41f, 0.50f, (IsDark ? 0.58f : 0.48f) + hoverEased * 0.14f));
+        draw.AddCircle(center, outerRadius - 0.6f * scale * strokeBoost, ImGui.GetColorU32(rimColor), outerSegs, 1.25f * scale * strokeBoost);
+        draw.AddCircle(center, artRadius + 0.35f * scale * strokeBoost, ImGui.GetColorU32(new Vector4(0f, 0f, 0f, 0.68f)), innerSegs, 1.35f * scale * strokeBoost);
 
-        draw.AddCircleFilled(center, 3.0f * scale * discScale, ImGui.GetColorU32(new Vector4(0.08f, 0.10f, 0.13f, 0.82f)), 24);
-        draw.AddCircle(center, 3.0f * scale * discScale, ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 0.34f)), 24, 0.9f);
+        draw.AddCircleFilled(center, 3.0f * detailScale * discScale, ImGui.GetColorU32(new Vector4(0.08f, 0.10f, 0.13f, 0.82f)), 32);
+        draw.AddCircle(center, 3.0f * detailScale * discScale, ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 0.34f)), 32, 0.9f * scale * strokeBoost);
 
         if (!drewImage)
         {
-            draw.AddText(ImGui.GetFont(), 15f, center - new Vector2(7f, 11f), ImGui.GetColorU32(new Vector4(0.9f, 0.94f, 1f, 0.85f)), "♪");
+            if (!plugin.IconAtlas.TryDraw(draw, HdIcon.Music, center, 22f * detailScale * discScale, new Vector4(0.9f, 0.94f, 1f, 0.88f)))
+            {
+                draw.AddText(ImGui.GetFont(), 15f * detailScale, center - new Vector2(7f, 11f) * detailScale, ImGui.GetColorU32(new Vector4(0.9f, 0.94f, 1f, 0.85f)), "♪");
+            }
         }
+
+        return (position, new Vector2(baseOuterSize));
     }
 
     private void DrawIdle(Vector2 cardPos, Vector2 cardSize, MediaSnapshot state, float scale, float deltaTime, float hoverMorph)
@@ -888,22 +1670,47 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
 
         var lyricEased = EaseOutCubic(lyricTransitionProgress);
         var textX = ModernTextX * scale;
-        var laneWidth = MathF.Max(10f, cardSize.X - 18f * scale - textX);
-        var verticalShift = MathF.Max(0f, cardSize.Y - 110f * scale) * 0.48f;
-        var headerShift = MathF.Max(0f, cardSize.Y - 110f * scale) * 0.22f;
+        var rightReserve = (IsGeminiAnime ? 50f : 18f) * scale;
+        var laneWidth = MathF.Max(10f, cardSize.X - rightReserve - textX);
         var draw = ImGui.GetWindowDrawList();
         var elapsed = UpdateMarquee(primary, secondary);
 
-        var idlePrimaryY = 20f * scale + verticalShift;
-        var targetTitleY = 8f * scale + headerShift;
+        float primaryRawSize;
+        using (PushFont(PrimaryFont))
+        {
+            primaryRawSize = ImGui.GetFontSize();
+        }
+
+        float secondaryRawSize;
+        using (PushFont(BodyFont))
+        {
+            secondaryRawSize = ImGui.GetFontSize();
+        }
+
+        // Dynamic vertical layout: always keep a clean gap between primary & secondary
+        // lines regardless of how large or different the two font sizes are.
+        var idleTopBound = 10f * scale;
+        var idleBottomBound = cardSize.Y - 26f * scale;
+        var idleAvailH = MathF.Max(24f * scale, idleBottomBound - idleTopBound);
+        var idleLayout = ComputeTwoLineLayout(primaryRawSize, secondaryRawSize, idleAvailH, minGap: 6f * scale, maxGap: 14f * scale, scale);
+        var idlePrimaryY = idleTopBound + MathF.Max(0f, (idleAvailH - idleLayout.TotalHeight) * 0.48f);
+        var idleSecondaryY = idlePrimaryY + idleLayout.FirstSize + idleLayout.Gap;
+
+        var controlsCenterY = 63f * scale + MathF.Max(0f, cardSize.Y - 110f * scale) * 0.48f;
+        var headerTopBound = 6f * scale + MathF.Max(0f, cardSize.Y - 110f * scale) * 0.10f;
+        var headerAvailH = MathF.Max(22f * scale, (controlsCenterY - 20f * scale - 4f * scale) - headerTopBound);
+        var targetLayout = ComputeTwoLineLayout(primaryRawSize * 0.86f, secondaryRawSize * 0.86f, headerAvailH, minGap: 3f * scale, maxGap: 8f * scale, scale);
+        var targetTitleY = headerTopBound;
+        var targetArtistY = targetTitleY + targetLayout.FirstSize + targetLayout.Gap;
+
         var morphedPrimaryY = idlePrimaryY + (targetTitleY - idlePrimaryY) * hoverMorph;
-        var primaryScale = 1f - 0.16f * hoverMorph;
+        var morphedPrimarySize = idleLayout.FirstSize + (targetLayout.FirstSize - idleLayout.FirstSize) * hoverMorph;
         var softenFactor = MathF.Sin(hoverMorph * MathF.PI);
         var ink = InkColor;
 
-        using (PushFont(primaryFont))
+        using (PushFont(PrimaryFont))
         {
-            var fontSize = ImGui.GetFontSize() * primaryScale;
+            var fontSize = morphedPrimarySize;
             var basePos = cardPos + new Vector2(textX, morphedPrimaryY);
             var laneSize = new Vector2(laneWidth, fontSize + 6f * scale);
 
@@ -928,15 +1735,13 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             DrawMarqueeText(draw, primary, inPos, laneSize, fontSize, inColor, bold: true, elapsed);
         }
 
-        var idleSecondaryY = 53f * scale + verticalShift;
-        var targetArtistY = 29f * scale + headerShift;
         var morphedSecondaryY = idleSecondaryY + (targetArtistY - idleSecondaryY) * hoverMorph;
-        var secondaryScale = 1f - 0.11f * hoverMorph;
+        var morphedSecondarySize = idleLayout.SecondSize + (targetLayout.SecondSize - idleLayout.SecondSize) * hoverMorph;
         var eqReserve = state.HasSession ? 24f * scale : 0f;
 
-        using (PushFont(bodyFont))
+        using (PushFont(BodyFont))
         {
-            var fontSize = ImGui.GetFontSize() * secondaryScale;
+            var fontSize = morphedSecondarySize;
             DrawMarqueeText(
                 draw,
                 secondary,
@@ -949,9 +1754,10 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
 
             if (state.HasSession)
             {
+                var eqRightOffset = (IsGeminiAnime ? 62f : 30f) * scale;
                 DrawMiniEqualizer(
                     draw,
-                    new Vector2(cardPos.X + cardSize.X - 30f * scale, cardPos.Y + morphedSecondaryY + fontSize * 0.78f),
+                    new Vector2(cardPos.X + cardSize.X - eqRightOffset, cardPos.Y + morphedSecondaryY + fontSize * 0.78f),
                     scale,
                     eqActivityAnim);
             }
@@ -960,17 +1766,18 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         DrawIdleProgress(cardPos, cardSize, state, scale, hoverMorph);
     }
 
-    private static void DrawMiniEqualizer(ImDrawListPtr draw, Vector2 basePos, float scale, float activity)
+    private void DrawMiniEqualizer(ImDrawListPtr draw, Vector2 basePos, float scale, float activity)
     {
+        var accent = AccentColor;
         var time = (float)ImGui.GetTime();
         var barWidth = 2.4f * scale;
         var barGap = 2.2f * scale;
         var maxBarHeight = 10.5f * scale;
         var minBarHeight = 2.4f * scale;
         var color = ImGui.GetColorU32(new Vector4(
-            ModernAccent.X,
-            ModernAccent.Y,
-            ModernAccent.Z,
+            accent.X,
+            accent.Y,
+            accent.Z,
             0.40f + activity * 0.56f));
 
         for (var i = 0; i < 3; i++)
@@ -980,10 +1787,22 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             var combined = wave * 0.65f + secondaryWave * 0.35f;
             var height = minBarHeight + (maxBarHeight - minBarHeight) * combined * activity;
             var x = basePos.X + i * (barWidth + barGap);
+            var barColor = color;
+            if (IsGeminiAnime)
+            {
+                var barVec = i == 0 ? GeminiSkinAssets.Periwinkle : (i == 1 ? GeminiSkinAssets.RoyalViolet : GeminiSkinAssets.StarGold);
+                barColor = ImGui.GetColorU32(new Vector4(barVec.X, barVec.Y, barVec.Z, 0.62f + activity * 0.36f));
+            }
+            else if (IsDeepSeekWhale)
+            {
+                var barVec = i == 0 ? DeepSeekSkinAssets.GlacierAqua : (i == 1 ? DeepSeekSkinAssets.SkyPulse : DeepSeekSkinAssets.FoamWhite);
+                barColor = ImGui.GetColorU32(new Vector4(barVec.X, barVec.Y, barVec.Z, 0.62f + activity * 0.36f));
+            }
+
             draw.AddRectFilled(
                 new Vector2(x, basePos.Y - height),
                 new Vector2(x + barWidth, basePos.Y),
-                color,
+                barColor,
                 barWidth * 0.5f);
         }
     }
@@ -998,240 +1817,84 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         var draw = ImGui.GetWindowDrawList();
         var sideInset = (22f + 31f * hoverMorph) * scale;
         var left = cardPos.X + sideInset;
-        var right = cardPos.X + cardSize.X - sideInset;
-        var thickness = 3.4f * scale;
+        var right = cardPos.X + cardSize.X - sideInset - (IsGeminiAnime ? 32f * scale : 0f);
+        var thickness = (IsGeminiAnime ? 4.4f : 3.4f) * scale;
         var y = cardPos.Y + cardSize.Y - 21f * scale;
         var smoothPos = GetSmoothPosition(state);
         var progress = Math.Clamp((float)(smoothPos / state.Duration), 0f, 1f);
-        var trackColor = IsDark
-            ? new Vector4(1f, 1f, 1f, 0.14f)
-            : new Vector4(0.10f, 0.14f, 0.20f, 0.13f);
-        var fillColor = IsDark
-            ? new Vector4(ModernAccent.X, ModernAccent.Y, ModernAccent.Z, 0.85f)
+        var accent = AccentColor;
+        var trackColor = IsGeminiAnime
+            ? new Vector4(0.47f, 0.41f, 0.85f, 0.16f)
+            : (IsDark
+                ? new Vector4(1f, 1f, 1f, 0.14f)
+                : new Vector4(0.10f, 0.14f, 0.20f, 0.13f));
+        var fillColor = (IsDark || IsCustomTheme || plugin.Config.UseCustomAccentInPreset)
+            ? new Vector4(accent.X, accent.Y, accent.Z, 0.85f)
             : new Vector4(0.12f, 0.16f, 0.21f, 0.78f);
+
+        if (IsDeepSeekWhale)
+        {
+            DeepSeekSkinAssets.DrawTideWaveBar(
+                draw,
+                new Vector2(left, y + thickness * 0.5f),
+                MathF.Max(1f, right - left),
+                progress,
+                thickness,
+                scale,
+                (float)ImGui.GetTime(),
+                eqActivityAnim,
+                alpha: 0.96f,
+                drawBubbleTip: true,
+                bubbleRadius: 4.3f * scale);
+            return;
+        }
 
         draw.AddRectFilled(new Vector2(left, y), new Vector2(right, y + thickness), ImGui.GetColorU32(trackColor), thickness);
         if (progress > 0f)
         {
-            draw.AddRectFilled(
-                new Vector2(left, y),
-                new Vector2(left + (right - left) * progress, y + thickness),
-                ImGui.GetColorU32(fillColor),
-                thickness);
+            if (IsGeminiAnime)
+            {
+                GeminiSkinAssets.DrawStarlightGradientBar(
+                    draw,
+                    new Vector2(left, y),
+                    new Vector2(left + (right - left) * progress, y + thickness),
+                    thickness,
+                    alpha: 0.96f,
+                    drawTipStar: true,
+                    starRadius: 4.8f * scale);
+            }
+            else
+            {
+                draw.AddRectFilled(
+                    new Vector2(left, y),
+                    new Vector2(left + (right - left) * progress, y + thickness),
+                    ImGui.GetColorU32(fillColor),
+                    thickness);
+            }
         }
     }
 
-    private void DrawPlaylist(Vector2 cardPos, Vector2 cardSize, float scale, bool interactive, float deltaTime, float expandEased)
+    private static (float FirstSize, float SecondSize, float Gap, float TotalHeight) ComputeTwoLineLayout(
+        float firstRaw,
+        float secondRaw,
+        float availableHeight,
+        float minGap,
+        float maxGap,
+        float scale)
     {
-        var draw = ImGui.GetWindowDrawList();
-        var slideY = (1f - expandEased) * 8f * scale;
-        var left = cardPos.X + 18f * scale;
-        var right = cardPos.X + cardSize.X - 14f * scale;
-        var closeSize = 24f * scale;
-        var closePosition = new Vector2(right - closeSize, cardPos.Y + 6f * scale + slideY);
-        var backSize = 24f * scale;
-        var backPosition = new Vector2(left, cardPos.Y + 6f * scale + slideY);
-        var headerLeft = left + backSize + 8f * scale;
-        var listTop = cardPos.Y + 42f * scale + slideY;
-        var listBottom = cardPos.Y + cardSize.Y - 14f * scale;
-        var scrollWidth = 5f * scale;
-        var scrollX = cardPos.X + cardSize.X - 14f * scale - scrollWidth;
-        var rowLeft = left;
-        var rowRight = scrollX - 9f * scale;
-
-        float headerWidth;
-        using (PushFont(titleFont))
+        var desiredGap = Math.Clamp(MathF.Min(firstRaw, secondRaw) * 0.28f, minGap, maxGap);
+        var needed = firstRaw + desiredGap + secondRaw;
+        if (needed <= availableHeight)
         {
-            draw.AddText(ImGui.GetFont(), ImGui.GetFontSize(), new Vector2(headerLeft, cardPos.Y + 10f * scale + slideY), ImGui.GetColorU32(InkColor), "播放列表");
-            headerWidth = ImGui.CalcTextSize("播放列表").X;
+            return (firstRaw, secondRaw, desiredGap, needed);
         }
 
-        var playlist = plugin.Playlist;
-        if (playlist is not null)
-        {
-            var info = plugin.PlaylistBusy
-                ? "正在播放所选歌曲…"
-                : !string.IsNullOrWhiteSpace(plugin.PlaylistError)
-                    ? plugin.PlaylistError
-                    : string.IsNullOrWhiteSpace(playlist.PlaylistName)
-                        ? $"{playlist.Items.Count} 首"
-                        : $"{playlist.PlaylistName} · {playlist.Items.Count} 首";
-            var infoColor = !plugin.PlaylistBusy && !string.IsNullOrWhiteSpace(plugin.PlaylistError)
-                ? new Vector4(0.90f, 0.34f, 0.28f, 1f)
-                : MutedColor;
-            using (PushFont(smallFont))
-            {
-                var infoX = headerLeft + headerWidth + 12f * scale;
-                draw.PushClipRect(new Vector2(infoX, cardPos.Y + 7f * scale + slideY), new Vector2(right - closeSize - 8f * scale, cardPos.Y + 34f * scale + slideY), true);
-                draw.AddText(ImGui.GetFont(), ImGui.GetFontSize(), new Vector2(infoX, cardPos.Y + 15f * scale + slideY), ImGui.GetColorU32(infoColor), info);
-                draw.PopClipRect();
-            }
-        }
-
-        if (DrawIconButton("##ModernPlaylistBack", ModernIcon.Back, backPosition, backSize, scale, true, "返回播放器", interactive: interactive, deltaTime: deltaTime))
-        {
-            plugin.ClosePlaylistPanel();
-            return;
-        }
-
-        if (DrawIconButton("##ModernPlaylistClose", ModernIcon.Close, closePosition, closeSize, scale, true, "返回播放器", interactive: interactive, deltaTime: deltaTime))
-        {
-            plugin.ClosePlaylistPanel();
-            return;
-        }
-
-        void DrawMessage(string message)
-        {
-            draw.PushClipRect(new Vector2(rowLeft, listTop), new Vector2(rowRight, MathF.Max(listTop + 1f, listBottom)), true);
-            using (PushFont(bodyFont))
-            {
-                draw.AddText(ImGui.GetFont(), ImGui.GetFontSize(), new Vector2(rowLeft + 4f * scale, listTop + 4f * scale), ImGui.GetColorU32(MutedColor), message);
-            }
-
-            draw.PopClipRect();
-        }
-
-        if (plugin.PlaylistLoading && playlist is null)
-        {
-            DrawMessage("正在读取播放列表…");
-            return;
-        }
-
-        if (playlist is null)
-        {
-            DrawMessage(string.IsNullOrWhiteSpace(plugin.PlaylistError) ? "暂无播放列表数据" : plugin.PlaylistError);
-            return;
-        }
-
-        var items = playlist.Items;
-        if (items.Count == 0)
-        {
-            DrawMessage("播放列表为空");
-            return;
-        }
-
-        if (listBottom - listTop < 24f * scale)
-        {
-            return;
-        }
-
-        var maxOffset = Math.Max(0, items.Count - 5);
-        plugin.PlaylistScrollOffset = Math.Clamp(plugin.PlaylistScrollOffset, 0, maxOffset);
-        modernPlaylistScrollVisual = ExpApproach(modernPlaylistScrollVisual, plugin.PlaylistScrollOffset, 16f, deltaTime);
-        var rowHeight = 32f * scale;
-
-        if (interactive && ImGui.IsMouseHoveringRect(new Vector2(rowLeft, listTop), new Vector2(scrollX + scrollWidth, listBottom)))
-        {
-            var wheel = ImGui.GetIO().MouseWheel;
-            if (MathF.Abs(wheel) > 0.01f)
-            {
-                plugin.PlaylistScrollOffset = Math.Clamp(plugin.PlaylistScrollOffset - (int)MathF.Round(wheel), 0, maxOffset);
-            }
-        }
-
-        draw.PushClipRect(new Vector2(rowLeft, listTop), new Vector2(rowRight, listBottom), true);
-        for (var row = 0; row < 5; row++)
-        {
-            var index = plugin.PlaylistScrollOffset + row;
-            if (index >= items.Count)
-            {
-                break;
-            }
-
-            var rowT = EaseOutCubic(SubProgress(modernPlaylistProgress, row * 0.055f, 0.65f + row * 0.055f));
-            var rowTop = listTop + row * rowHeight + (1f - rowT) * 10f * scale;
-            var rowMin = new Vector2(rowLeft, rowTop);
-            var rowMax = new Vector2(rowRight, rowTop + rowHeight);
-            var item = items[index];
-            var isCurrent = index == playlist.CurrentIndex;
-
-            ImGui.SetCursorScreenPos(rowMin);
-            using (ImRaii.Disabled(plugin.PlaylistBusy || !interactive))
-            {
-                if (ImGui.InvisibleButton(PlaylistRowIds[row], new Vector2(rowMax.X - rowMin.X, rowHeight)))
-                {
-                    _ = plugin.PlayPlaylistItemAsync(item.Id);
-                }
-            }
-
-            var rowHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
-            playlistRowHoverAnim[row] = ExpApproach(playlistRowHoverAnim[row], rowHovered ? 1f : 0f, 18f, deltaTime);
-            var hoverAmt = playlistRowHoverAnim[row];
-            var rowVtxStart = draw.VtxBuffer.Size;
-
-            if (isCurrent)
-            {
-                draw.AddRectFilled(rowMin, rowMax, ImGui.GetColorU32(new Vector4(ModernAccent.X, ModernAccent.Y, ModernAccent.Z, (IsDark ? 0.20f : 0.13f) + hoverAmt * 0.06f)), 9f * scale);
-            }
-            else if (hoverAmt > 0.01f)
-            {
-                var hoverBg = IsDark
-                    ? new Vector4(1f, 1f, 1f, 0.08f * hoverAmt)
-                    : new Vector4(0.10f, 0.14f, 0.22f, 0.065f * hoverAmt);
-                draw.AddRectFilled(rowMin, rowMax, ImGui.GetColorU32(hoverBg), 9f * scale);
-            }
-
-            if (isCurrent)
-            {
-                var dotPulse = 0.5f + 0.5f * MathF.Sin((float)ImGui.GetTime() * 3.4f);
-                var dotCenter = new Vector2(rowLeft + 8f * scale, rowTop + rowHeight * 0.5f);
-                draw.AddCircleFilled(dotCenter, (2.8f + dotPulse * 1.4f) * scale, ImGui.GetColorU32(new Vector4(ModernAccent.X, ModernAccent.Y, ModernAccent.Z, 0.24f * (1f - dotPulse * 0.5f))), 20);
-                draw.AddCircleFilled(dotCenter, 2.8f * scale, ImGui.GetColorU32(ModernAccent), 20);
-            }
-
-            var textX = rowLeft + 18f * scale;
-            var laneWidth = MathF.Max(10f, rowRight - textX - 8f * scale);
-            using (PushFont(bodyFont))
-            {
-                var fSize = ImGui.GetFontSize();
-                DrawMarqueeText(draw, item.Title, new Vector2(textX, rowTop + 1f * scale), new Vector2(laneWidth, fSize + 2f * scale), fSize, ImGui.GetColorU32(InkColor), bold: isCurrent, elapsed: 0f);
-            }
-
-            using (PushFont(smallFont))
-            {
-                var fSize = ImGui.GetFontSize();
-                DrawMarqueeText(draw, item.Artist, new Vector2(textX, rowTop + 17f * scale), new Vector2(laneWidth, fSize + 2f * scale), fSize, ImGui.GetColorU32(MutedColor), bold: false, elapsed: 0f);
-            }
-
-            if (rowT < 0.999f)
-            {
-                ApplyLayerAlpha(draw, rowVtxStart, rowT);
-            }
-        }
-
-        draw.PopClipRect();
-
-        var trackHeight = MathF.Max(1f, listBottom - listTop);
-        var scrollTrack = IsDark ? new Vector4(1f, 1f, 1f, 0.10f) : new Vector4(0.10f, 0.14f, 0.20f, 0.09f);
-        draw.AddRectFilled(new Vector2(scrollX, listTop), new Vector2(scrollX + scrollWidth, listBottom), ImGui.GetColorU32(scrollTrack), 2.5f * scale);
-        if (maxOffset > 0)
-        {
-            var thumbHeight = MathF.Max(22f * scale, trackHeight * 5f / items.Count);
-            var thumbTop = listTop + (trackHeight - thumbHeight) * Math.Clamp(modernPlaylistScrollVisual / maxOffset, 0f, 1f);
-            var scrollHovered = false;
-            var scrollActive = false;
-            if (interactive)
-            {
-                ImGui.SetCursorScreenPos(new Vector2(scrollX - 4f * scale, listTop));
-                ImGui.InvisibleButton("##ModernPlaylistScroll", new Vector2(16f * scale, trackHeight));
-                scrollHovered = ImGui.IsItemHovered();
-                scrollActive = ImGui.IsItemActive();
-                if (scrollActive)
-                {
-                    var ratio = Math.Clamp((ImGui.GetIO().MousePos.Y - listTop) / MathF.Max(1f, trackHeight), 0f, 1f);
-                    var usable = MathF.Max(1f, trackHeight - thumbHeight);
-                    var thumbStart = Math.Clamp(ratio * trackHeight - thumbHeight * 0.5f, 0f, usable);
-                    plugin.PlaylistScrollOffset = (int)MathF.Round(thumbStart / usable * maxOffset);
-                    modernPlaylistScrollVisual = plugin.PlaylistScrollOffset;
-                }
-            }
-
-            scrollHoverAnim = ExpApproach(scrollHoverAnim, (scrollHovered || scrollActive) ? 1f : 0f, 16f, deltaTime);
-            var thumbColor = IsDark
-                ? new Vector4(0.86f, 0.90f, 0.96f, 0.36f + scrollHoverAnim * 0.34f)
-                : new Vector4(0.20f, 0.24f, 0.30f, 0.48f + scrollHoverAnim * 0.30f);
-            draw.AddRectFilled(new Vector2(scrollX, thumbTop), new Vector2(scrollX + scrollWidth, thumbTop + thumbHeight), ImGui.GetColorU32(thumbColor), 2.5f * scale);
-        }
+        var compactGap = MathF.Max(3f * scale, minGap * 0.75f);
+        var usableText = MathF.Max(14f * scale, availableHeight - compactGap);
+        var fitScale = Math.Clamp(usableText / MathF.Max(1f, firstRaw + secondRaw), 0.45f, 1f);
+        var first = firstRaw * fitScale;
+        var second = secondRaw * fitScale;
+        return (first, second, compactGap, first + compactGap + second);
     }
 
     private static (float Alpha, float OffsetY, float Scale) ComputeStaggerSpring(
@@ -1241,12 +1904,17 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         float end,
         float liftPixels,
         float minScale,
-        float overshoot)
+        float overshoot,
+        bool smoothNoOvershoot = false)
     {
         var raw = SubProgress(progress, start, end);
         var alpha = SmoothStep(raw);
-        var motion = entering ? EaseOutBack(raw, overshoot) : EaseOutCubic(raw);
-        return (alpha, (1f - motion) * liftPixels, MathF.Max(0.2f, minScale + (1f - minScale) * motion));
+        var motion = smoothNoOvershoot
+            ? SmoothStep(raw)
+            : (entering ? EaseOutBack(raw, overshoot) : EaseOutCubic(raw));
+        var effectiveLift = smoothNoOvershoot ? liftPixels * 0.45f : liftPixels;
+        var effectiveMinScale = smoothNoOvershoot ? MathF.Max(minScale, 0.92f) : minScale;
+        return (alpha, (1f - motion) * effectiveLift, MathF.Max(0.2f, effectiveMinScale + (1f - effectiveMinScale) * motion));
     }
 
     private void DrawControls(
@@ -1257,36 +1925,62 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         bool interactive,
         float deltaTime,
         float revealProgress,
-        bool entering)
+        bool entering,
+        bool mirrored,
+        bool smoothNoOvershoot,
+        Vector2 coverHitPos,
+        Vector2 coverHitSize)
     {
         var copy = GetModernCopy(state);
         var draw = ImGui.GetWindowDrawList();
         var elapsed = UpdateMarquee(copy.Title, copy.Subtitle);
-        var textX = ModernTextX * scale;
-        var right = cardSize.X - 14f * scale;
+        var chibiEdgeMargin = (IsGeminiAnime ? 48f : 14f) * scale;
+        var textX = mirrored ? chibiEdgeMargin : ModernTextX * scale;
+        var right = mirrored ? cardSize.X - ModernTextX * scale : cardSize.X - chibiEdgeMargin;
         var hideSize = 24f * scale;
         var lockSize = 22f * scale;
         var listSize = 22f * scale;
         var buttonGap = 8f * scale;
-        var headerShift = MathF.Max(0f, cardSize.Y - 110f * scale) * 0.22f;
+        var headerShift = MathF.Max(0f, cardSize.Y - 110f * scale) * 0.14f;
         var headerWidth = MathF.Max(10f, right - textX - hideSize - lockSize - buttonGap - 8f * scale);
+        var verticalShiftPre = MathF.Max(0f, cardSize.Y - 110f * scale) * 0.48f;
+        var controlsCenterYPre = 63f * scale + verticalShiftPre;
+        var controlsTopY = controlsCenterYPre - 20f * scale - 4f * scale;
+        var headerTopY = 6f * scale + headerShift;
+        var headerAvailableH = MathF.Max(22f * scale, controlsTopY - headerTopY);
 
         var headerRaw = SubProgress(revealProgress, 0.14f, 0.85f);
         var headerAlpha = SmoothStep(headerRaw);
         var headerSlide = (1f - EaseOutQuart(headerRaw)) * 8f * scale;
         if (headerAlpha > 0.005f)
         {
-            var headerVtx = draw.VtxBuffer.Size;
-            using (PushFont(titleFont))
+            float titleRawH;
+            using (PushFont(TitleFont))
             {
-                var fSize = ImGui.GetFontSize();
-                DrawMarqueeText(draw, copy.Title, cardPos + new Vector2(textX, 8f * scale + headerShift + headerSlide), new Vector2(headerWidth, fSize + 2f * scale), fSize, ImGui.GetColorU32(InkColor), bold: true, elapsed);
+                titleRawH = ImGui.GetFontSize();
             }
 
-            using (PushFont(smallFont))
+            float subRawH;
+            using (PushFont(SmallFont))
             {
-                var fSize = ImGui.GetFontSize();
-                DrawMarqueeText(draw, copy.Subtitle, cardPos + new Vector2(textX, 29f * scale + headerShift + headerSlide * 1.15f), new Vector2(headerWidth, fSize + 2f * scale), fSize, ImGui.GetColorU32(MutedColor), bold: false, elapsed);
+                subRawH = ImGui.GetFontSize();
+            }
+
+            var headerLayout = ComputeTwoLineLayout(titleRawH, subRawH, headerAvailableH, minGap: 4f * scale, maxGap: 9f * scale, scale);
+            var titleY = headerTopY + MathF.Max(0f, (headerAvailableH - headerLayout.TotalHeight) * 0.35f);
+            var subY = titleY + headerLayout.FirstSize + headerLayout.Gap;
+
+            var headerVtx = draw.VtxBuffer.Size;
+            using (PushFont(TitleFont))
+            {
+                var fSize = headerLayout.FirstSize;
+                DrawMarqueeText(draw, copy.Title, cardPos + new Vector2(textX, titleY + headerSlide), new Vector2(headerWidth, fSize + 3f * scale), fSize, ImGui.GetColorU32(InkColor), bold: true, elapsed);
+            }
+
+            using (PushFont(SmallFont))
+            {
+                var fSize = headerLayout.SecondSize;
+                DrawMarqueeText(draw, copy.Subtitle, cardPos + new Vector2(textX, subY + headerSlide * 1.15f), new Vector2(headerWidth, fSize + 3f * scale), fSize, ImGui.GetColorU32(MutedColor), bold: false, elapsed);
             }
 
             ApplyLayerAlpha(draw, headerVtx, headerAlpha);
@@ -1302,6 +1996,9 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         {
             var actionsVtx = draw.VtxBuffer.Size;
             var lockBounce = lockPopAnim < 1f ? (0.82f + 0.18f * EaseOutBack(lockPopAnim, 1.8f)) : 1f;
+            var lockTooltip = IsMiniMode
+                ? (plugin.Config.OverlayLocked ? "解锁窗口（移开鼠标后恢复收起为黑胶唱片）" : "锁定窗口位置、尺寸并保持展开（移开鼠标不收起）")
+                : (plugin.Config.OverlayLocked ? "解锁窗口位置和尺寸" : "锁定窗口位置和尺寸");
             if (DrawIconButton(
                     "##ModernLock",
                     plugin.Config.OverlayLocked ? ModernIcon.Lock : ModernIcon.Unlock,
@@ -1309,7 +2006,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
                     lockSize,
                     scale,
                     true,
-                    plugin.Config.OverlayLocked ? "解锁窗口位置和尺寸" : "锁定窗口位置和尺寸",
+                    lockTooltip,
                     interactive: interactive,
                     deltaTime: deltaTime,
                     toggled: plugin.Config.OverlayLocked,
@@ -1362,9 +2059,9 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         var nextCenterX = playCenterX + playSize * 0.5f + gap + previousSize * 0.5f;
         var playlistCenterX = nextCenterX + previousSize * 0.5f + modeGap + listSize * 0.5f;
 
-        var playSpring = ComputeStaggerSpring(revealProgress, entering, 0.04f, 0.72f, 15f * scale, 0.78f, 1.40f);
-        var innerSpring = ComputeStaggerSpring(revealProgress, entering, 0.12f, 0.82f, 13f * scale, 0.84f, 1.35f);
-        var outerSpring = ComputeStaggerSpring(revealProgress, entering, 0.20f, 0.92f, 11f * scale, 0.86f, 1.25f);
+        var playSpring = ComputeStaggerSpring(revealProgress, entering, 0.04f, 0.72f, 15f * scale, 0.78f, 1.40f, smoothNoOvershoot);
+        var innerSpring = ComputeStaggerSpring(revealProgress, entering, 0.12f, 0.82f, 13f * scale, 0.84f, 1.35f, smoothNoOvershoot);
+        var outerSpring = ComputeStaggerSpring(revealProgress, entering, 0.20f, 0.92f, 11f * scale, 0.86f, 1.25f, smoothNoOvershoot);
 
         var hasPlaybackMode = !string.IsNullOrEmpty(state.PlaybackMode);
         if (outerSpring.Alpha > 0.005f)
@@ -1470,20 +2167,20 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
                     listSize,
                     scale,
                     state.HasSession,
-                    hasNetEasePlaylist ? "播放列表" : "播放记录（当前会话）",
+                    plugin.PlaylistOpen ? "关闭播放列表" : (hasNetEasePlaylist ? "打开播放列表" : "打开播放记录（当前会话）"),
                     interactive: interactive,
                     deltaTime: deltaTime,
+                    toggled: plugin.PlaylistOpen,
                     disabledTooltip: "当前播放器不可用",
                     extraScale: outerSpring.Scale))
             {
-                plugin.OpenPlaylistPanel();
-                return;
+                plugin.TogglePlaylistPanel();
             }
 
             ApplyLayerAlpha(draw, listVtx, outerSpring.Alpha);
         }
 
-        var volSpring = ComputeStaggerSpring(revealProgress, entering, 0.24f, 0.96f, 11f * scale, 1f, 1.15f);
+        var volSpring = ComputeStaggerSpring(revealProgress, entering, 0.24f, 0.96f, 11f * scale, 1f, 1.15f, smoothNoOvershoot);
         if (volSpring.Alpha > 0.005f)
         {
             var volVtx = draw.VtxBuffer.Size;
@@ -1491,18 +2188,17 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             ApplyLayerAlpha(draw, volVtx, volSpring.Alpha);
         }
 
-        var seekSpring = ComputeStaggerSpring(revealProgress, entering, 0.18f, 0.94f, 10f * scale, 1f, 1.10f);
+        var seekSpring = ComputeStaggerSpring(revealProgress, entering, 0.18f, 0.94f, 10f * scale, 1f, 1.10f, smoothNoOvershoot);
         if (seekSpring.Alpha > 0.005f)
         {
             var seekVtx = draw.VtxBuffer.Size;
-            DrawHoverProgress(cardPos + new Vector2(0f, seekSpring.OffsetY), cardSize, state, scale, interactive, deltaTime);
+            DrawHoverProgress(cardPos + new Vector2(0f, seekSpring.OffsetY), cardSize, state, scale, interactive, deltaTime, mirrored);
             ApplyLayerAlpha(draw, seekVtx, seekSpring.Alpha);
         }
 
         if (interactive)
         {
-            var coverHit = cardPos + new Vector2(ModernCoverLeft * scale, ModernCoverTop * scale + verticalShift);
-            DrawDragRegion(coverHit, new Vector2(ModernCoverSize * scale), "ModernDrag");
+            DrawDragRegion(coverHitPos, coverHitSize, "ModernDrag");
         }
     }
 
@@ -1526,27 +2222,31 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         }
     }
 
-    private void DrawHoverProgress(Vector2 cardPos, Vector2 cardSize, MediaSnapshot state, float scale, bool interactive, float deltaTime)
+    private void DrawHoverProgress(Vector2 cardPos, Vector2 cardSize, MediaSnapshot state, float scale, bool interactive, float deltaTime, bool mirrored)
     {
         var draw = ImGui.GetWindowDrawList();
-        var left = cardPos.X + 14f * scale;
-        var right = cardPos.X + cardSize.X - 14f * scale;
+        var left = cardPos.X + (IsGeminiAnime && mirrored ? 48f : 14f) * scale;
+        var right = cardPos.X + cardSize.X - (IsGeminiAnime && !mirrored ? 48f : 14f) * scale;
         var shownPosition = seekDragging ? TimeSpan.FromSeconds(seekPreviewSeconds) : GetSmoothPosition(state);
         var leftText = FormatSecondsCached(shownPosition, ref cachedPosSeconds, ref cachedPosText);
         var rightText = FormatSecondsCached(state.Duration, ref cachedDurSeconds, ref cachedDurText);
         var timeCenterY = 0f;
+        var leftTimeW = 34f * scale;
+        var rightTimeW = 34f * scale;
 
-        using (PushFont(smallFont))
+        using (PushFont(SmallFont))
         {
             var fSize = ImGui.GetFontSize();
-            var timeY = cardPos.Y + cardSize.Y - 26f * scale;
+            leftTimeW = ImGui.CalcTextSize(leftText).X;
+            rightTimeW = ImGui.CalcTextSize(rightText).X;
+            var timeY = cardPos.Y + cardSize.Y - MathF.Max(24f * scale, fSize + 10f * scale);
             timeCenterY = timeY + fSize * 0.5f;
-            draw.AddText(ImGui.GetFont(), fSize, new Vector2(left, timeY), ImGui.GetColorU32(MutedColor), leftText);
-            draw.AddText(ImGui.GetFont(), fSize, new Vector2(right - ImGui.CalcTextSize(rightText).X, timeY), ImGui.GetColorU32(MutedColor), rightText);
+            DrawCrispText(draw, ImGui.GetFont(), fSize, new Vector2(left, timeY), ImGui.GetColorU32(MutedColor), leftText);
+            DrawCrispText(draw, ImGui.GetFont(), fSize, new Vector2(right - rightTimeW, timeY), ImGui.GetColorU32(MutedColor), rightText);
         }
 
-        var barLeft = left + 39f * scale;
-        var barRight = right - 39f * scale;
+        var barLeft = left + MathF.Max(39f * scale, leftTimeW + 8f * scale);
+        var barRight = right - MathF.Max(39f * scale, rightTimeW + 8f * scale);
         var seekHeight = 18f * scale;
         DrawSeek(state, new Vector2(barLeft, timeCenterY - seekHeight * 0.5f), new Vector2(MathF.Max(10f, barRight - barLeft), seekHeight), scale, interactive, shownPosition, deltaTime);
     }
@@ -1587,7 +2287,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             seekPreviewSeconds = progress * duration;
         }
 
-        if (seekDragging && ImGui.IsMouseReleased(ImGuiMouseButton.Left))
+        if (seekDragging && (ImGui.IsMouseReleased(ImGuiMouseButton.Left) || !ImGui.IsMouseDown(ImGuiMouseButton.Left)))
         {
             seekDragging = false;
             _ = plugin.SeekToAsync(TimeSpan.FromSeconds(seekPreviewSeconds));
@@ -1600,29 +2300,87 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         var thickness = (3.6f + 1.4f * seekHoverAnim) * scale;
         var trackMin = new Vector2(position.X, centerY - thickness * 0.5f);
         var trackMax = new Vector2(position.X + size.X, centerY + thickness * 0.5f);
-        var trackBg = IsDark
-            ? new Vector4(1f, 1f, 1f, 0.14f + 0.05f * seekHoverAnim)
-            : new Vector4(0.12f, 0.16f, 0.22f, 0.13f + 0.04f * seekHoverAnim);
+        if (IsDeepSeekWhale)
+        {
+            var tipRadius = seekHoverAnim > 0.02f
+                ? (5.6f + (seekDragging ? 1.0f : 0f)) * scale * (0.65f + 0.35f * seekHoverAnim)
+                : 4.1f * scale;
+            DeepSeekSkinAssets.DrawTideWaveBar(
+                draw,
+                new Vector2(position.X, centerY),
+                size.X,
+                progress,
+                thickness,
+                scale,
+                (float)ImGui.GetTime(),
+                eqActivityAnim,
+                alpha: state.CanSeek ? 0.96f : 0.45f,
+                drawBubbleTip: true,
+                bubbleRadius: tipRadius);
+            return;
+        }
+
+        var trackBg = IsGeminiAnime
+            ? new Vector4(0.47f, 0.41f, 0.85f, 0.16f + 0.06f * seekHoverAnim)
+            : (IsDark
+                ? new Vector4(1f, 1f, 1f, 0.14f + 0.05f * seekHoverAnim)
+                : new Vector4(0.12f, 0.16f, 0.22f, 0.13f + 0.04f * seekHoverAnim));
         draw.AddRectFilled(trackMin, trackMax, ImGui.GetColorU32(trackBg), thickness);
 
+        var accent = AccentColor;
         if (progress > 0f)
         {
-            var baseFill = IsDark
-                ? new Vector4(0.88f, 0.92f, 0.96f, state.CanSeek ? 0.85f : 0.40f)
-                : new Vector4(0.15f, 0.18f, 0.22f, state.CanSeek ? 0.84f : 0.35f);
-            var fillColor = state.CanSeek
-                ? Vector4.Lerp(baseFill, new Vector4(ModernAccent.X, ModernAccent.Y, ModernAccent.Z, 0.96f), seekHoverAnim * 0.80f)
-                : baseFill;
-            draw.AddRectFilled(trackMin, new Vector2(position.X + size.X * progress, trackMax.Y), ImGui.GetColorU32(fillColor), thickness);
+            if (IsGeminiAnime)
+            {
+                GeminiSkinAssets.DrawStarlightGradientBar(
+                    draw,
+                    trackMin,
+                    new Vector2(position.X + size.X * progress, trackMax.Y),
+                    thickness,
+                    alpha: state.CanSeek ? 0.96f : 0.45f,
+                    drawTipStar: seekHoverAnim <= 0.05f,
+                    starRadius: 4.6f * scale);
+            }
+            else
+            {
+                var baseFill = IsDark
+                    ? new Vector4(0.88f, 0.92f, 0.96f, state.CanSeek ? 0.85f : 0.40f)
+                    : new Vector4(0.15f, 0.18f, 0.22f, state.CanSeek ? 0.84f : 0.35f);
+                var fillColor = state.CanSeek
+                    ? Vector4.Lerp(baseFill, new Vector4(accent.X, accent.Y, accent.Z, 0.96f), seekHoverAnim * 0.80f)
+                    : baseFill;
+                draw.AddRectFilled(trackMin, new Vector2(position.X + size.X * progress, trackMax.Y), ImGui.GetColorU32(fillColor), thickness);
+            }
         }
 
         if (seekHoverAnim > 0.02f)
         {
             var handle = new Vector2(position.X + size.X * progress, centerY);
-            var radius = (5.4f + (seekDragging ? 0.8f : 0f)) * scale * seekHoverAnim;
-            draw.AddCircleFilled(handle, radius + 2.4f * scale, ImGui.GetColorU32(new Vector4(ModernAccent.X, ModernAccent.Y, ModernAccent.Z, 0.22f * seekHoverAnim)), 28);
-            draw.AddCircleFilled(handle, radius, ImGui.GetColorU32(Vector4.One), 28);
-            draw.AddCircle(handle, radius, ImGui.GetColorU32(IsDark ? ModernAccent : LightInk), 28, 1.8f * scale);
+            if (IsGeminiAnime)
+            {
+                var starR = (7.2f + (seekDragging ? 1.2f : 0f)) * scale * seekHoverAnim;
+                GeminiSkinAssets.DrawFourPointStar(
+                    draw,
+                    handle,
+                    starR * 1.38f,
+                    ImGui.GetColorU32(new Vector4(GeminiSkinAssets.LilacPink.X, GeminiSkinAssets.LilacPink.Y, GeminiSkinAssets.LilacPink.Z, 0.34f * seekHoverAnim)),
+                    null,
+                    0f);
+                GeminiSkinAssets.DrawFourPointStar(
+                    draw,
+                    handle,
+                    starR,
+                    ImGui.GetColorU32(Vector4.One),
+                    ImGui.GetColorU32(GeminiSkinAssets.StarGold),
+                    1.6f * scale);
+            }
+            else
+            {
+                var radius = (5.4f + (seekDragging ? 0.8f : 0f)) * scale * seekHoverAnim;
+                draw.AddCircleFilled(handle, radius + 2.4f * scale, ImGui.GetColorU32(new Vector4(accent.X, accent.Y, accent.Z, 0.22f * seekHoverAnim)), 28);
+                draw.AddCircleFilled(handle, radius, ImGui.GetColorU32(Vector4.One), 28);
+                draw.AddCircle(handle, radius, ImGui.GetColorU32(IsDark ? accent : LightInk), 28, 1.8f * scale);
+            }
         }
     }
 
@@ -1698,25 +2456,38 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             : new Vector4(0.12f, 0.16f, 0.22f, 0.13f + 0.04f * volumeHoverAnim);
         draw.AddRectFilled(trackMin, trackMax, ImGui.GetColorU32(trackBg), trackHeight);
 
+        var accent = AccentColor;
         if (ratio > 0f)
         {
-            draw.AddRectFilled(
-                trackMin,
-                new Vector2(barLeft + barWidth * ratio, trackMax.Y),
-                ImGui.GetColorU32(new Vector4(ModernAccent.X, ModernAccent.Y, ModernAccent.Z, state.HasSession && !muted ? 0.95f : 0.35f)),
-                trackHeight);
+            if (IsGeminiAnime)
+            {
+                GeminiSkinAssets.DrawStarlightGradientBar(
+                    draw,
+                    trackMin,
+                    new Vector2(barLeft + barWidth * ratio, trackMax.Y),
+                    trackHeight,
+                    alpha: state.HasSession && !muted ? 0.95f : 0.35f);
+            }
+            else
+            {
+                draw.AddRectFilled(
+                    trackMin,
+                    new Vector2(barLeft + barWidth * ratio, trackMax.Y),
+                    ImGui.GetColorU32(new Vector4(accent.X, accent.Y, accent.Z, state.HasSession && !muted ? 0.95f : 0.35f)),
+                    trackHeight);
+            }
         }
 
         if (volumeHoverAnim > 0.02f)
         {
             var handle = new Vector2(barLeft + barWidth * ratio, centerY);
             var radius = (4.8f + (modernVolumeDragging ? 0.7f : 0f)) * scale * volumeHoverAnim;
-            draw.AddCircleFilled(handle, radius + 2.0f * scale, ImGui.GetColorU32(new Vector4(ModernAccent.X, ModernAccent.Y, ModernAccent.Z, 0.20f * volumeHoverAnim)), 28);
+            draw.AddCircleFilled(handle, radius + 2.0f * scale, ImGui.GetColorU32(new Vector4(accent.X, accent.Y, accent.Z, 0.20f * volumeHoverAnim)), 28);
             draw.AddCircleFilled(handle, radius, ImGui.GetColorU32(Vector4.One), 28);
-            draw.AddCircle(handle, radius, ImGui.GetColorU32(ModernAccent), 28, 1.8f * scale);
+            draw.AddCircle(handle, radius, ImGui.GetColorU32(accent), 28, 1.8f * scale);
         }
 
-        if (modernVolumeDragging && ImGui.IsMouseReleased(ImGuiMouseButton.Left))
+        if (modernVolumeDragging && (ImGui.IsMouseReleased(ImGuiMouseButton.Left) || !ImGui.IsMouseDown(ImGuiMouseButton.Left)))
         {
             modernVolumeDragging = false;
             _ = plugin.SetVolumeAsync(modernVolumePreview);
@@ -1784,38 +2555,48 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         var scaleFactor = (1f + visual.Hover * (primary ? 0.065f : 0.08f) - visual.Press * 0.09f) * extraScale;
         var animatedSize = size * scaleFactor;
         var ink = InkColor;
+        var accent = AccentColor;
 
         if (primary)
         {
             var radius = animatedSize * 0.5f;
             var bright = visual.Hover * 0.04f - visual.Press * 0.04f;
             var circleColor = new Vector4(
-                Math.Clamp(ModernAccent.X + bright, 0f, 1f),
-                Math.Clamp(ModernAccent.Y + bright, 0f, 1f),
-                Math.Clamp(ModernAccent.Z + bright, 0f, 1f),
+                Math.Clamp(accent.X + bright, 0f, 1f),
+                Math.Clamp(accent.Y + bright, 0f, 1f),
+                Math.Clamp(accent.Z + bright, 0f, 1f),
                 enabled ? (0.90f + visual.Hover * 0.07f + visual.Press * 0.03f) : 0.30f);
 
             if (enabled)
             {
                 var breath = eqActivityAnim > 0.02f ? (0.5f + 0.5f * MathF.Sin((float)ImGui.GetTime() * 2.8f)) * eqActivityAnim : 0f;
-                draw.AddCircleFilled(center, radius + (2.0f + visual.Hover * 2.4f + breath * 1.8f) * scale, ImGui.GetColorU32(new Vector4(ModernAccent.X, ModernAccent.Y, ModernAccent.Z, (IsDark ? 0.10f : 0.07f) + visual.Hover * 0.11f + breath * 0.06f)), 48);
-                draw.AddCircleFilled(center + new Vector2(0f, (2.2f - visual.Press * 1.2f) * scale), radius + 0.8f * scale, ImGui.GetColorU32(new Vector4(0.04f, 0.34f, 0.19f, 0.16f + visual.Hover * 0.08f)), 48);
+                draw.AddCircleFilled(center, radius + (2.0f + visual.Hover * 2.4f + breath * 1.8f) * scale, ImGui.GetColorU32(new Vector4(accent.X, accent.Y, accent.Z, (IsDark ? 0.10f : 0.07f) + visual.Hover * 0.11f + breath * 0.06f)), 48);
+                draw.AddCircleFilled(center + new Vector2(0f, (2.2f - visual.Press * 1.2f) * scale), radius + 0.8f * scale, ImGui.GetColorU32(new Vector4(accent.X * 0.45f, accent.Y * 0.45f, accent.Z * 0.45f, 0.18f + visual.Hover * 0.08f)), 48);
             }
 
             if (visual.Pulse > 0.01f && enabled)
             {
                 var rippleProgress = EaseOutCubic(1f - visual.Pulse);
-                draw.AddCircle(center, radius * (1.0f + rippleProgress * 0.48f), ImGui.GetColorU32(new Vector4(ModernAccent.X, ModernAccent.Y, ModernAccent.Z, visual.Pulse * 0.42f)), 48, (1.8f - rippleProgress * 0.6f) * scale);
+                draw.AddCircle(center, radius * (1.0f + rippleProgress * 0.48f), ImGui.GetColorU32(new Vector4(accent.X, accent.Y, accent.Z, visual.Pulse * 0.42f)), 48, (1.8f - rippleProgress * 0.6f) * scale);
             }
 
             draw.AddCircleFilled(center, radius, ImGui.GetColorU32(circleColor), 48);
+            if (IsGeminiAnime && enabled)
+            {
+                draw.AddCircle(center, radius - 0.8f * scale, ImGui.GetColorU32(new Vector4(GeminiSkinAssets.StarGold.X, GeminiSkinAssets.StarGold.Y, GeminiSkinAssets.StarGold.Z, 0.72f)), 48, 1.35f * scale);
+            }
+            else if (IsDeepSeekWhale && enabled)
+            {
+                draw.AddCircle(center, radius - 0.8f * scale, ImGui.GetColorU32(new Vector4(DeepSeekSkinAssets.FoamWhite.X, DeepSeekSkinAssets.FoamWhite.Y, DeepSeekSkinAssets.FoamWhite.Z, 0.75f)), 48, 1.35f * scale);
+            }
+
             if (morphPlayPause)
             {
-                DrawMorphingPlayPause(draw, center, animatedSize, alpha, playPauseMorph);
+                DrawMorphingPlayPause(draw, center, animatedSize, scale, alpha, playPauseMorph);
             }
             else
             {
-                DrawIcon(draw, icon, center, animatedSize, new Vector4(1f, 1f, 1f, alpha));
+                DrawIcon(draw, icon, center, animatedSize, scale, new Vector4(1f, 1f, 1f, alpha));
             }
         }
         else
@@ -1823,7 +2604,9 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             var pillRadius = size * (0.52f + visual.Hover * 0.06f - visual.Press * 0.04f) * extraScale;
             if (enabled && toggled)
             {
-                var toggleBg = IsDark ? ModernAccent : new Vector4(LightInk.X, LightInk.Y, LightInk.Z, 0.90f + visual.Hover * 0.08f);
+                var toggleBg = (IsDark || IsCustomTheme || IsGeminiAnime || plugin.Config.UseCustomAccentInPreset)
+                    ? accent
+                    : new Vector4(LightInk.X, LightInk.Y, LightInk.Z, 0.90f + visual.Hover * 0.08f);
                 draw.AddCircleFilled(center, pillRadius, ImGui.GetColorU32(toggleBg), 36);
             }
             else if (enabled && visual.Hover > 0.01f)
@@ -1843,7 +2626,7 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             var iconColor = toggled
                 ? new Vector4(1f, 1f, 1f, enabled ? 0.96f : 0.45f)
                 : new Vector4(ink.X, ink.Y, ink.Z, alpha);
-            DrawIcon(draw, icon, center, animatedSize, iconColor);
+            DrawIcon(draw, icon, center, animatedSize, scale, iconColor);
         }
 
         if (hovered && (!string.IsNullOrEmpty(tooltip) || !string.IsNullOrEmpty(disabledTooltip)))
@@ -1862,11 +2645,21 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         return enabled && clicked;
     }
 
-    private static void DrawMorphingPlayPause(ImDrawListPtr draw, Vector2 center, float buttonSize, float alpha, float morph)
+    private void DrawMorphingPlayPause(ImDrawListPtr draw, Vector2 center, float buttonSize, float scale, float alpha, float morph)
     {
         var t = SmoothStep(morph);
         var playAlpha = (1f - t) * alpha;
         var pauseAlpha = t * alpha;
+        var iconBaseSize = buttonSize * 0.58f;
+
+        var drewPlay = playAlpha <= 0.01f
+            || plugin.IconAtlas.TryDraw(draw, HdIcon.Play, center, iconBaseSize * (1f - 0.28f * t), new Vector4(1f, 1f, 1f, playAlpha), t * 0.42f);
+        var drewPause = pauseAlpha <= 0.01f
+            || plugin.IconAtlas.TryDraw(draw, HdIcon.Pause, center, iconBaseSize * (0.72f + 0.28f * t), new Vector4(1f, 1f, 1f, pauseAlpha), -(1f - t) * 0.30f);
+        if (drewPlay && drewPause)
+        {
+            return;
+        }
 
         if (playAlpha > 0.01f)
         {
@@ -1890,6 +2683,23 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         }
     }
 
+    private void DrawCrispText(ImDrawListPtr draw, ImFontPtr font, float fontSize, Vector2 pos, uint color, string text)
+    {
+        var snapped = new Vector2(MathF.Round(pos.X), MathF.Round(pos.Y));
+        if (plugin.Config.TextShadow)
+        {
+            var sourceAlpha = ((color >> 24) & 0xFFu) / 255f;
+            var shadowAlpha = sourceAlpha * plugin.Config.TextShadowOpacity;
+            if (shadowAlpha > 0.01f)
+            {
+                var shadowColor = ImGui.GetColorU32(new Vector4(0f, 0f, 0f, shadowAlpha));
+                draw.AddText(font, fontSize, snapped + new Vector2(1f, 1f), shadowColor, text);
+            }
+        }
+
+        draw.AddText(font, fontSize, snapped, color, text);
+    }
+
     private void DrawMarqueeText(ImDrawListPtr draw, string text, Vector2 pos, Vector2 laneSize, float fontSize, uint color, bool bold, float elapsed)
     {
         if (laneSize.X <= 1f || string.IsNullOrEmpty(text))
@@ -1897,7 +2707,11 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
             return;
         }
 
-        var boldOffset = bold ? 1f : 0f;
+        // Only apply faux bold offset on GameAxis; modern FreeType fonts (NotoSansCjkMedium etc.)
+        // are already crisp at target weight and double-drawing horizontally makes CJK blurry.
+        var useFauxBold = bold && plugin.Config.FontSource == OverlayFontSource.GameAxis;
+        var boldOffset = useFauxBold ? 1f : 0f;
+        var font = ImGui.GetFont();
         var textWidth = ImGui.CalcTextSize(text).X * (fontSize / Math.Max(1f, ImGui.GetFontSize())) + boldOffset;
         var overflowing = textWidth > laneSize.X;
         var gap = Math.Max(0f, plugin.Config.MarqueeGap);
@@ -1909,19 +2723,19 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
 
         draw.PushClipRect(pos, pos + laneSize, true);
         var origin = new Vector2(pos.X - offset, pos.Y);
-        draw.AddText(ImGui.GetFont(), fontSize, origin, color, text);
-        if (bold)
+        DrawCrispText(draw, font, fontSize, origin, color, text);
+        if (useFauxBold)
         {
-            draw.AddText(ImGui.GetFont(), fontSize, origin + new Vector2(boldOffset, 0f), color, text);
+            draw.AddText(font, fontSize, new Vector2(MathF.Round(origin.X + boldOffset), MathF.Round(origin.Y)), color, text);
         }
 
         if (overflowing)
         {
             var wrapped = new Vector2(origin.X + textWidth + gap, origin.Y);
-            draw.AddText(ImGui.GetFont(), fontSize, wrapped, color, text);
-            if (bold)
+            DrawCrispText(draw, font, fontSize, wrapped, color, text);
+            if (useFauxBold)
             {
-                draw.AddText(ImGui.GetFont(), fontSize, wrapped + new Vector2(boldOffset, 0f), color, text);
+                draw.AddText(font, fontSize, new Vector2(MathF.Round(wrapped.X + boldOffset), MathF.Round(wrapped.Y)), color, text);
             }
         }
 
@@ -1941,8 +2755,8 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         return MathF.Max(0f, (float)ImGui.GetTime() - marqueeStartedAt);
     }
 
-    private static IDisposable PushFont(IFontHandle handle) =>
-        handle.Available ? handle.Push() : EmptyScope.Instance;
+    private static IDisposable PushFont(IFontHandle? handle) =>
+        handle is { Available: true } ? handle.Push() : EmptyScope.Instance;
 
     private static string GetPlaybackModeLabel(string mode) => mode switch
     {
@@ -2109,8 +2923,38 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         DrawRoundCap(draw, a0, stroke, colorValue);
     }
 
-    private static void DrawIcon(ImDrawListPtr draw, ModernIcon icon, Vector2 center, float buttonSize, Vector4 color)
+    private void DrawIcon(ImDrawListPtr draw, ModernIcon icon, Vector2 center, float buttonSize, float scale, Vector4 color)
     {
+        var hdIcon = icon switch
+        {
+            ModernIcon.Previous => HdIcon.Previous,
+            ModernIcon.Next => HdIcon.Next,
+            ModernIcon.Play => HdIcon.Play,
+            ModernIcon.Pause => HdIcon.Pause,
+            ModernIcon.Back => HdIcon.Back,
+            ModernIcon.List => HdIcon.List,
+            ModernIcon.ModeCycle => HdIcon.ModeCycle,
+            ModernIcon.ModeSingle => HdIcon.ModeSingle,
+            ModernIcon.ModeRandom => HdIcon.ModeRandom,
+            ModernIcon.ModeOrder => HdIcon.ModeOrder,
+            ModernIcon.Lock => HdIcon.Lock,
+            ModernIcon.Unlock => HdIcon.Unlock,
+            ModernIcon.Close => HdIcon.Close,
+            _ => HdIcon.Music,
+        };
+
+        var fillRatio = icon switch
+        {
+            ModernIcon.Play or ModernIcon.Pause => 0.58f,
+            ModernIcon.Previous or ModernIcon.Next => 0.72f,
+            ModernIcon.Close => 0.68f,
+            _ => 0.80f,
+        };
+        if (plugin.IconAtlas.TryDraw(draw, hdIcon, center, buttonSize * fillRatio, color))
+        {
+            return;
+        }
+
         var colorValue = ImGui.GetColorU32(color);
         var unit = buttonSize / 24f;
         switch (icon)
@@ -2222,8 +3066,20 @@ internal sealed class MusicOverlayWindow : Window, IDisposable
         }
     }
 
-    private static void DrawSpeaker(ImDrawListPtr draw, Vector2 center, float scale, Vector4 color, bool muted, float volumeRatio)
+    private void DrawSpeaker(ImDrawListPtr draw, Vector2 center, float scale, Vector4 color, bool muted, float volumeRatio)
     {
+        var hdIcon = muted
+            ? HdIcon.VolumeMute
+            : volumeRatio <= 0.01f
+                ? HdIcon.VolumeOff
+                : volumeRatio < 0.45f
+                    ? HdIcon.VolumeLow
+                    : HdIcon.VolumeHigh;
+        if (plugin.IconAtlas.TryDraw(draw, hdIcon, center, 19f * scale, color))
+        {
+            return;
+        }
+
         var colorValue = ImGui.GetColorU32(color);
         var c = new Vector2(MathF.Round(center.X), MathF.Round(center.Y));
         draw.AddRectFilled(c + new Vector2(-7.2f * scale, -2.6f * scale), c + new Vector2(-3.2f * scale, 2.6f * scale), colorValue, 1.2f * scale);
