@@ -83,6 +83,17 @@ internal sealed class WinRtDispatcher : IDisposable
         catch (ObjectDisposedException)
         {
         }
+
+        if (Thread.CurrentThread != thread)
+        {
+            try
+            {
+                thread.Join(800);
+            }
+            catch
+            {
+            }
+        }
     }
 
     private bool TryPost(Action action)
@@ -129,6 +140,18 @@ internal sealed class WinRtDispatcher : IDisposable
             }
             catch (InvalidOperationException)
             {
+                // Dispatcher is shutting down: still run continuation on ThreadPool
+                // so in-flight awaits / SemaphoreSlim releases never hang forever.
+                ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    try
+                    {
+                        callback(state);
+                    }
+                    catch
+                    {
+                    }
+                });
             }
         }
 

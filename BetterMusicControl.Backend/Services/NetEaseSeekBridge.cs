@@ -278,17 +278,26 @@ internal static class NetEaseSeekBridge
     {
         try
         {
-            foreach (var process in Process.GetProcessesByName("cloudmusic"))
+            var processes = Process.GetProcessesByName("cloudmusic");
+            var found = false;
+            foreach (var process in processes)
             {
                 using (process)
                 {
+                    if (found)
+                    {
+                        continue;
+                    }
+
                     var handle = process.MainWindowHandle;
                     if (handle != IntPtr.Zero && IsWindowVisible(handle) && !IsIconic(handle))
                     {
-                        return true;
+                        found = true;
                     }
                 }
             }
+
+            return found;
         }
         catch
         {
@@ -329,10 +338,12 @@ internal static class NetEaseSeekBridge
                         activeContext = null;
                         return;
                     }
-                }
 
-                BlindWindows(context);
-                RestoreFocusIfStolen(context);
+                    // Keep window ghosting & focus restore serialized with Cancel()
+                    // so unload can never race and leave NetEase permanently transparent.
+                    BlindWindows(context);
+                    RestoreFocusIfStolen(context);
+                }
             }
         }
         catch

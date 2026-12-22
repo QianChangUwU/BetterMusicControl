@@ -10,7 +10,7 @@
         <SatelliteResourceLanguages>xxx</SatelliteResourceLanguages>
         <AssemblyName>BetterMusicControl</AssemblyName>
         <RootNamespace>BetterMusicControl</RootNamespace>
-        <Version>1.0.0.1</Version>
+        <Version>1.1.0.0</Version>
         <Authors>xiaozi</Authors>
         <Description>精致的 FFXIV 游戏内迷你音乐控制悬浮窗，支持歌词显示、黑胶特效、网易云完整歌单/进度跳转/播放模式与 QQ 音乐等 SMTC 播放器控制。</Description>
         <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
@@ -44,6 +44,30 @@
                           PrivateAssets="all" />
         <EmbeddedResource Include="..\BetterMusicControl.Backend\bin\$(Configuration)\net10.0-windows10.0.19041.0\BetterMusicControl.Backend.dll">
             <LogicalName>BetterMusicControl.Embedded.BetterMusicControl.Backend.dll</LogicalName>
+            <WithCulture>false</WithCulture>
+        </EmbeddedResource>
+        <EmbeddedResource Include="images\icons_hd_48.png">
+            <LogicalName>BetterMusicControl.Embedded.icons_hd_48.png</LogicalName>
+            <WithCulture>false</WithCulture>
+        </EmbeddedResource>
+        <EmbeddedResource Include="images\icons_hd_96.png">
+            <LogicalName>BetterMusicControl.Embedded.icons_hd_96.png</LogicalName>
+            <WithCulture>false</WithCulture>
+        </EmbeddedResource>
+        <EmbeddedResource Include="images\gemini_chibi.png">
+            <LogicalName>BetterMusicControl.Embedded.gemini_chibi.png</LogicalName>
+            <WithCulture>false</WithCulture>
+        </EmbeddedResource>
+        <EmbeddedResource Include="images\gemini_peek.png">
+            <LogicalName>BetterMusicControl.Embedded.gemini_peek.png</LogicalName>
+            <WithCulture>false</WithCulture>
+        </EmbeddedResource>
+        <EmbeddedResource Include="images\deepseek_chibi.png">
+            <LogicalName>BetterMusicControl.Embedded.deepseek_chibi.png</LogicalName>
+            <WithCulture>false</WithCulture>
+        </EmbeddedResource>
+        <EmbeddedResource Include="images\deepseek_lounge.png">
+            <LogicalName>BetterMusicControl.Embedded.deepseek_lounge.png</LogicalName>
             <WithCulture>false</WithCulture>
         </EmbeddedResource>
     </ItemGroup>

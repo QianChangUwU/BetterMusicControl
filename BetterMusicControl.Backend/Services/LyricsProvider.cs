@@ -367,6 +367,7 @@ internal sealed class LyricsProvider
                         if (cache.Count >= 64)
                         {
                             cache.Clear();
+                            loadedSongIds.Clear();
                         }
 
                         cache[key] = track;
